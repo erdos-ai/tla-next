@@ -1373,7 +1373,6 @@ impl Decoder<'_> {
                 if flags
                     & !(0x7f
                         | Definition::STARTUP_WARNING_ONLY
-                        | Definition::KEPT_READING_REGISTERS
                         | Definition::NESTED_SUBSTITUTION
                         | Definition::CONFIGURED_SUBSTITUTE
                         | Definition::NAMED_AT_STARTUP)

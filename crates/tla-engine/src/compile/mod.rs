@@ -54,8 +54,8 @@ use tla_values::{Bail, Id, Store};
 
 use crate::footprint::Footprint;
 use crate::machine::{
-    BINDING_KEYS, BoundName, Eval, Key, Machine, Member, Parts, Program, Recursive, Step,
-    ThroughKey,
+    BINDING_KEYS, BoundName, Eval, Key, Machine, Member, Parts, Program, Recursive, RegisterReads,
+    Step, ThroughKey,
 };
 use crate::memo::EPOCH_KEYS;
 
@@ -141,10 +141,7 @@ pub const INITIAL_SLOT: u32 = 9;
 /// TLCExt's Trace: the tuple of the records of the states from an initial state to the one the
 /// search expands (`Machine::trace`).
 pub const TRACE_SLOT: u32 = 10;
-/// Remembering the function a use of a LET's function as a value built (`Built::Slot`), which a
-/// value read out of a table wouldn't.
-const BUILDS_SLOT: u32 = 11;
-const SEARCH_SLOTS: [u32; 11] = [
+const SEARCH_SLOTS: [u32; 10] = [
     LEVEL_SLOT,
     NEXT_LEVEL_SLOT,
     DISTINCT_SLOT,
@@ -155,14 +152,11 @@ const SEARCH_SLOTS: [u32; 11] = [
     QUEUE_SLOT,
     INITIAL_SLOT,
     TRACE_SLOT,
-    BUILDS_SLOT,
 ];
 
 const MAXIMUM_MEMO_WIDTH: usize = 6;
 const WEIGHTY_NODES: u32 = 5;
 const MAXIMUM_EXPANSION: u32 = 2000;
-const REGISTER_READ_AGAIN: &str =
-    "unsupported: a definition or an argument that reads a register, evaluated more than once";
 const TEXT_BUILTINS: [&str; 7] = [
     "Print",
     "PrintT",
@@ -926,145 +920,7 @@ enum Binding {
     },
     Recursive {
         definition: NodeId,
-        built: Built,
     },
-}
-
-/// What becomes of a function that reads a register once a use of it as a value builds it. TLC
-/// keeps what it built (`FcnLambdaValue.toFcnRcd`) for the later uses, its applications too, and
-/// until then evaluates the body at each application. The engine evaluates it at every use, and
-/// where it knows what the first one built, declines a later use that gives another value.
-#[derive(Clone, Copy)]
-enum Built {
-    /// Nothing sets a register between its uses, or no use builds it.
-    Alike,
-    /// The engine doesn't follow it, and declines a use of it as a value.
-    Unfollowed,
-    /// A LET's: the slots of what TLC built since the LET began, where the engine knows which use
-    /// builds it (`converting_operands`) and that the `LazyValue` holds it from then on, which
-    /// every later use reads; and before that of what a use that may have built it gave.
-    Slot { kept: Option<u32>, seen: u32 },
-    /// As `Slot`, for one TLC keeps from its start on: the machine's slots, for the whole run.
-    Startup { kept: usize, seen: usize },
-}
-
-/// How far a use converts a function TLC keeps lazy.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Converting {
-    /// The function, but not each value it holds, which TLC may keep lazy in turn.
-    Outer,
-    /// Those too, as it compares each.
-    Whole,
-}
-
-fn holds_scalars(machine: &Machine<'_>, function: Id) -> bool {
-    use tla_values::store::{KIND_BOOL, KIND_FUNCTION, KIND_INT, KIND_STRING, KIND_TUPLE};
-    let store = &machine.store;
-    matches!(store.kind_of(function), KIND_FUNCTION | KIND_TUPLE)
-        && (0..store.size_of(function)).all(|index| {
-            let value = store.get_range_value(function, index);
-            matches!(
-                store.kind_of(value),
-                KIND_BOOL | KIND_INT | KIND_STRING | tla_values::store::KIND_MODEL
-            )
-        })
-}
-
-impl Built {
-    /// What TLC certainly built.
-    fn kept(self, machine: &Machine<'_>) -> Option<Id> {
-        match self {
-            Built::Slot { kept, .. } => kept.map(|kept| machine.locals[kept as usize]),
-            Built::Startup { kept, .. } => Some(machine.onces[kept]),
-            Built::Alike | Built::Unfollowed => None,
-        }
-        .filter(|&kept| kept != crate::memo::EMPTY)
-    }
-
-    /// Where the machine holds what a use that may have built it gave.
-    fn seen<'a>(self, machine: &'a mut Machine<'_>) -> Option<&'a mut Id> {
-        match self {
-            Built::Alike | Built::Unfollowed => None,
-            Built::Slot { seen, .. } => Some(&mut machine.locals[seen as usize]),
-            Built::Startup { seen, .. } => Some(&mut machine.onces[seen]),
-        }
-    }
-
-    fn footprint(self) -> Footprint {
-        match self {
-            Built::Slot { kept, seen } => Footprint {
-                slots: [seen].into_iter().chain(kept).collect(),
-                ..Footprint::default()
-            },
-            _ => Footprint::default(),
-        }
-    }
-
-    /// An application of the function to `keys`, one after the other, which `apply` evaluates.
-    fn apply(
-        self,
-        machine: &mut Machine<'_>,
-        keys: &[Id],
-        apply: impl FnOnce(&mut Machine<'_>) -> Outcome<Id>,
-    ) -> Outcome<Id> {
-        let apply_built = |machine: &mut Machine<'_>, built: Id| {
-            keys.iter().try_fold(built, |built, &key| {
-                lazy_function::apply(machine, built, key)
-            })
-        };
-        if let Some(kept) = self.kept(machine) {
-            return apply_built(machine, kept);
-        }
-        let value = apply(machine);
-        let seen = self.seen(machine).map_or(crate::memo::EMPTY, |seen| *seen);
-        if seen == crate::memo::EMPTY {
-            return value;
-        }
-        match (&value, apply_built(machine, seen)) {
-            (Ok(value), Ok(seen)) if *value == seen => {}
-            (Err(_), Err(_)) => {}
-            _ => return Err(Bail(REGISTER_READ_AGAIN)),
-        }
-        value
-    }
-
-    /// A use of the function as a value, which `build` evaluates.
-    fn build(
-        self,
-        machine: &mut Machine<'_>,
-        converting: Option<Converting>,
-        build: &Eval,
-    ) -> Outcome<Id> {
-        if let Some(kept) = self.kept(machine) {
-            return Ok(kept);
-        }
-        let value = build(machine);
-        if let Some(seen) = self.seen(machine)
-            && *seen != crate::memo::EMPTY
-        {
-            if value != Ok(*seen) {
-                return Err(Bail(REGISTER_READ_AGAIN));
-            }
-        } else if let Ok(value) = value
-            && let Some(seen) = self.seen(machine)
-        {
-            *seen = value;
-        }
-        if let Ok(value) = value
-            && converting.is_some_and(|converting| {
-                converting == Converting::Whole || holds_scalars(machine, value)
-            })
-        {
-            match self {
-                Built::Slot {
-                    kept: Some(kept), ..
-                } => machine.locals[kept as usize] = value,
-                Built::Startup { kept, .. } => machine.onces[kept] = value,
-                _ => {}
-            }
-        }
-        value
-    }
 }
 
 struct Argument {
@@ -1119,11 +975,22 @@ fn argument_context(argument: &Argument) -> Context {
     }
 }
 
+enum LiteralKey {
+    Number(i32),
+    Text(TextId),
+}
+
+#[derive(Default)]
+struct FoundReads {
+    keys: Vec<LiteralKey>,
+    reads_any: bool,
+    is_level_seen: bool,
+}
+
 struct LazyFunction {
     definition: NodeId,
     context: Context,
     primed: RefCell<Option<Compiled>>,
-    built: Built,
 }
 
 #[derive(Clone, Copy)]
@@ -1255,7 +1122,6 @@ pub(crate) struct RecursiveFunction {
     /// Where TLC keeps it lazy as it starts and its body prints, the machine's slot of the
     /// function it converts to (`Compiler::kept_lazy_conversion`).
     converted: Option<usize>,
-    built: Built,
     assumed: RefCell<Footprint>,
     body_footprint: RefCell<Option<Footprint>>,
     fixed_point: Rc<FixedPoint>,
@@ -1301,10 +1167,8 @@ pub struct Compiler<'a> {
     conversion_onces: HashMap<NodeId, usize>,
     /// The references to such a function TLC converts as it evaluates the expression around them
     /// (`converting_operands`), and whether the node being compiled is one.
-    converting_references: HashMap<NodeId, Converting>,
-    converting: Option<Converting>,
-    /// The machine's slots of `Built::Startup::seen`.
-    seen_onces: HashMap<NodeId, usize>,
+    converting_references: HashSet<NodeId>,
+    is_converting: bool,
     global_function_scopes: HashMap<NodeId, Rc<Scope>>,
     int_slots: HashSet<u32>,
     /// How many ENABLED actions the compiler is inside, whose private next state also holds the
@@ -1315,8 +1179,6 @@ pub struct Compiler<'a> {
     /// not initialize, where what reads the constructor reads none of them: each compiles to a
     /// value nothing reads (`with_null_substituted`).
     null_substituted: Vec<NodeId>,
-    /// How many recursive definitions' bodies hold what is compiled.
-    recursions: u32,
     variable_extent: usize,
     at: TextId,
     depth: u32,
@@ -1520,15 +1382,13 @@ impl<'a> Compiler<'a> {
             reaching_startup: RefCell::new(None),
             written_records: RefCell::new(HashMap::new()),
             conversion_onces: HashMap::new(),
-            converting_references: HashMap::new(),
-            converting: None,
-            seen_onces: HashMap::new(),
+            converting_references: HashSet::new(),
+            is_converting: false,
             global_function_scopes: HashMap::new(),
             int_slots: HashSet::new(),
             enabled_depth: 0,
             silent_enabled_depth: 0,
             null_substituted: Vec::new(),
-            recursions: 0,
             variable_extent: ir.variables.len(),
             at: ir
                 .texts
@@ -2495,9 +2355,6 @@ impl<'a> Compiler<'a> {
         let (mut once, mut each) = (Vec::new(), Vec::new());
         for &definition in definitions {
             let definition = self.definition(definition);
-            if let DefinitionForm::Function(bounds) = &definition.form {
-                once.extend(bounds.iter().map(|bound| bound.set));
-            }
             let is_value = definition.flags & Definition::RECURSIVE == 0
                 && matches!(&definition.form, DefinitionForm::Operator(params) if params.is_empty());
             if is_value {
@@ -2699,14 +2556,14 @@ impl<'a> Compiler<'a> {
             } else {
                 context.clone()
             };
-            let converting = self.converting_operands(node, context);
+            let converting = self.converting_operands(node);
             self.converting_references.extend(converting);
             let was_converting = std::mem::replace(
-                &mut self.converting,
-                self.converting_references.get(&node).copied(),
+                &mut self.is_converting,
+                self.converting_references.contains(&node),
             );
             let compiled = self.compile_node(node, &inner);
-            self.converting = was_converting;
+            self.is_converting = was_converting;
             compiled.and_then(|compiled| {
                 if !context.can_print && compiled.is_printing() {
                     return self.decline_print("Print where TLC evaluates it otherwise");
@@ -3058,9 +2915,7 @@ impl<'a> Compiler<'a> {
             NodeKind::Identifier(name) if name.is_local => lookup(&context.scope, name.text)
                 .is_some_and(|found| match found.binding {
                     Binding::Slot(_) => true,
-                    Binding::Recursive { definition, .. } => {
-                        self.is_kept_lazy_at_startup(definition)
-                    }
+                    Binding::Recursive { definition } => self.is_kept_lazy_at_startup(definition),
                     _ => false,
                 }),
             NodeKind::Identifier(name) => match name.resolution {
@@ -5281,41 +5136,35 @@ impl<'a> Compiler<'a> {
             })
             .filter_map(|argument| argument.once_slot)
             .collect();
-        if !slots.is_empty() && !Self::is_eval_only(&body) {
+        if slots.is_empty() {
+            return Ok(body);
+        }
+        if !Self::is_eval_only(&body) {
             return unsupported(
                 "a LET definition with effects, named more than once, held in parts",
             );
         }
-        Ok(Self::clearing_slots(slots, body))
-    }
-
-    // The LET's body, with the slots of what a use of its functions built cleared as it begins.
-    fn follow_built(slots: Vec<u32>, body: Compiled) -> Compiling<Compiled> {
-        let slots: Vec<u32> = slots
-            .into_iter()
-            .filter(|slot| body.footprint.slots.contains(slot))
-            .collect();
-        if !slots.is_empty() && !Self::is_eval_only(&body) {
-            return Err(CompileError::Bail(REGISTER_READ_AGAIN.to_owned()));
-        }
-        Ok(Self::clearing_slots(slots, body))
-    }
-
-    fn clearing_slots(slots: Vec<u32>, body: Compiled) -> Compiled {
-        if slots.is_empty() {
-            return body;
-        }
         let inner = body.eval.clone();
         let footprint = body.footprint.without_slots(&slots);
-        Compiled {
+        Ok(Compiled {
             footprint,
             is_costly: false,
             is_constant: false,
             interval: None,
             ..body.with_eval(eval(move |machine| {
-                machine.clearing(&slots, |machine| inner(machine))
+                let saved: Vec<Id> = slots
+                    .iter()
+                    .map(|&slot| {
+                        std::mem::replace(&mut machine.locals[slot as usize], crate::memo::EMPTY)
+                    })
+                    .collect();
+                let value = inner(machine);
+                for (&slot, kept) in slots.iter().zip(saved) {
+                    machine.locals[slot as usize] = kept;
+                }
+                value
             }))
-        }
+        })
     }
 
     // A use of a LET definition, an argument or a substitute the body may read more than once,
@@ -5438,18 +5287,13 @@ impl<'a> Compiler<'a> {
                     return Self::read_once(slot, &compiled);
                 }
                 if !argument.is_each_use_alike && compiled.uses_registers() {
-                    return Err(CompileError::Bail(REGISTER_READ_AGAIN.to_owned()));
+                    return unsupported(
+                        "a definition or an argument that reads a register, evaluated more than once",
+                    );
                 }
                 Ok(compiled)
             }
             Binding::Value { compiled, lazy } => {
-                // Outside a recursion the engine has always evaluated it anew at each use.
-                if self.recursions > 0
-                    && let Some(lazy) = lazy
-                    && compiled.uses_registers()
-                {
-                    return self.note_built(lazy.built, (**compiled).clone());
-                }
                 let Some(lazy) = lazy
                     .as_ref()
                     .filter(|lazy| context.is_primed && !lazy.context.is_primed)
@@ -5470,7 +5314,7 @@ impl<'a> Compiler<'a> {
                 *lazy.primed.borrow_mut() = Some(primed.clone());
                 Ok(primed)
             }
-            Binding::Recursive { definition, .. } => {
+            Binding::Recursive { definition } => {
                 let recursive =
                     self.get_recursive_function(*definition, context, Some(Rc::clone(node)))?;
                 self.materialize_recursive(&recursive)
@@ -5479,66 +5323,11 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // A use as a value of a function that reads a register, which may be the use that builds it.
-    fn note_built(&self, built: Built, compiled: Compiled) -> Compiling<Compiled> {
-        match built {
-            Built::Alike => return Ok(compiled),
-            _ if !compiled.uses_registers() => return Ok(compiled),
-            Built::Slot { .. } | Built::Startup { .. } if Self::is_eval_only(&compiled) => {}
-            _ => return Err(CompileError::Bail(REGISTER_READ_AGAIN.to_owned())),
-        }
-        let converting = self.converting;
-        let inner = compiled.eval.clone();
-        let footprint = compiled.footprint.merge(&built.footprint());
-        let footprint = match built {
-            Built::Slot { .. } => footprint.merge(&Footprint::slot(BUILDS_SLOT)),
-            _ => footprint,
-        };
-        Ok(Compiled {
-            footprint,
-            is_costly: false,
-            is_constant: false,
-            interval: None,
-            ..compiled.with_eval(eval(move |machine| {
-                built.build(machine, converting, &inner)
-            }))
-        })
-    }
-
-    // What TLC's start makes of a definition that reads a register only through an operator it
-    // passes, which `getLevelBound` misses: it takes the definition for a constant and keeps the
-    // function it computes, lazy, for the run.
-    fn built_from_startup(&mut self, node: NodeId) -> Built {
-        if self.definition(node).flags & Definition::KEPT_READING_REGISTERS != 0 {
-            let kept = self.conversion_once(node);
-            let seen = *self.seen_onces.entry(node).or_insert_with(|| {
-                self.program.once_count += 1;
-                self.program.once_count - 1
-            });
-            Built::Startup { kept, seen }
-        } else {
-            Built::Alike
-        }
-    }
-
     fn compile_definition_reference(
         &mut self,
         node: NodeId,
         context: &Context,
     ) -> Compiling<Compiled> {
-        let definition = self.definition(node);
-        let compiled = self.compile_definition_value(node, context)?;
-        if definition.flags & Definition::KEPT_READING_REGISTERS == 0
-            || !matches!(definition.form, DefinitionForm::Operator(_))
-            || !self.recursive_function_of(node, &mut Vec::new()).is_some()
-        {
-            return Ok(compiled);
-        }
-        let built = self.built_from_startup(node);
-        self.note_built(built, compiled)
-    }
-
-    fn compile_definition_value(&mut self, node: NodeId, context: &Context) -> Compiling<Compiled> {
         let definition = self.definition(node);
         if let Some(startup) = self.startup_definitions.get(&node) {
             let compiled = match startup {
@@ -6350,7 +6139,7 @@ impl<'a> Compiler<'a> {
     /// applying it anew (`apply`), selecting each element without caching (`toTuple`, as
     /// `<<1>> = F`, `F \in Seq(Int)` or a set holding it does), or building another lazy value
     /// (`takeExcept`), so the engine stops at every other use of it as a value.
-    fn converting_operands(&self, node: NodeId, context: &Context) -> Vec<(NodeId, Converting)> {
+    fn converting_operands(&self, node: NodeId) -> Vec<NodeId> {
         let NodeKind::Apply { name, args } = self.node(node).1 else {
             return Vec::new();
         };
@@ -6359,90 +6148,33 @@ impl<'a> Compiler<'a> {
         else {
             return Vec::new();
         };
-        let Some(function) = self.kept_lazy_reference(*left, context) else {
+        let Some(function) = self.kept_lazy_reference(*left) else {
             return Vec::new();
         };
         match self.builtin_name(index) {
-            "=" | "#" | "/=" if self.kept_lazy_reference(*right, context) == Some(function) => {
-                vec![(*left, Converting::Whole), (*right, Converting::Whole)]
+            "=" | "#" | "/=" if self.kept_lazy_reference(*right) == Some(function) => {
+                vec![*left, *right]
             }
-            "=" | "#" | "/=" if self.is_inert(*right) => vec![(*left, Converting::Outer)],
+            "=" | "#" | "/=" if self.is_inert(*right) => vec![*left],
             "\\in" | "\\notin"
                 if matches!(self.node(*right).1, NodeKind::FunctionSet { domain, range }
                     if self.is_inert(*domain) && self.is_inert(*range)) =>
             {
-                vec![(*left, Converting::Outer)]
+                vec![*left]
             }
             _ => Vec::new(),
         }
     }
 
-    fn kept_lazy_reference(&self, node: NodeId, context: &Context) -> Option<NodeId> {
+    fn kept_lazy_reference(&self, node: NodeId) -> Option<NodeId> {
         let NodeKind::Identifier(name) = self.node(node).1 else {
             return None;
         };
-        if name.is_local {
-            return match lookup(&context.scope, name.text)?.binding {
-                Binding::Recursive {
-                    definition,
-                    built: Built::Slot { kept: Some(_), .. },
-                } => Some(definition),
-                _ => None,
-            };
-        }
         let Resolution::Definition(index) = name.resolution else {
             return None;
         };
         let definition = self.ir.definitions[index as usize];
-        let is_kept = self.is_kept_lazy_at_startup(definition)
-            || (self.definition(definition).flags & Definition::KEPT_READING_REGISTERS != 0
-                && self
-                    .recursive_function_of(definition, &mut Vec::new())
-                    .is_some());
-        is_kept.then_some(definition)
-    }
-
-    // The recursive function a definition is, or without parameters names as its value, through a
-    // LET or another such definition: evaluating it reads nothing of its body.
-    fn recursive_function_of(&self, node: NodeId, seen: &mut Vec<NodeId>) -> Option<NodeId> {
-        if seen.contains(&node) {
-            return None;
-        }
-        seen.push(node);
-        let definition = self.definition(node);
-        match &definition.form {
-            DefinitionForm::Function(_) => {
-                return (definition.flags & (Definition::RECURSIVE | Definition::SELF_REFERENTIAL)
-                    != 0)
-                    .then_some(node);
-            }
-            DefinitionForm::Operator(params) if !params.is_empty() => return None,
-            DefinitionForm::Operator(_) => {}
-        }
-        let mut body = definition.body;
-        let mut lets = Vec::new();
-        while let NodeKind::Let {
-            definitions,
-            body: inner,
-            ..
-        } = self.node(body).1
-        {
-            lets.extend(definitions);
-            body = *inner;
-        }
-        let NodeKind::Identifier(name) = self.node(body).1 else {
-            return None;
-        };
-        let named = if name.is_local {
-            lets.into_iter()
-                .copied()
-                .rfind(|&bound| self.definition(bound).name == name.text)
-        } else if let Resolution::Definition(index) = name.resolution {
-            Some(self.ir.definitions[index as usize])
-        } else {
-            None
-        };
-        self.recursive_function_of(named?, seen)
+        (!name.is_local && self.is_kept_lazy_at_startup(definition)).then_some(definition)
     }
 
     // Whether an expression is written of constants TLC evaluates without effect or failure:
@@ -6894,69 +6626,45 @@ impl<'a> Compiler<'a> {
         if !seen.insert(id) {
             return false;
         }
-        let is_writing = match kind {
-            NodeKind::Apply { name, .. }
-            | NodeKind::Identifier(name)
-            | NodeKind::OperatorReference(name) => self.may_name_write_register(name, scope, seen),
+        let resolution = match kind {
+            NodeKind::Apply { name, .. } | NodeKind::Identifier(name) if !name.is_local => {
+                Some(name.resolution)
+            }
+            NodeKind::Identifier(name) => {
+                return lookup(scope, name.text)
+                    .map(|found| match &found.binding {
+                        Binding::Slot(_) => false,
+                        Binding::Argument(argument) => self.may_write_register(
+                            argument.expression,
+                            &argument.context.scope,
+                            seen,
+                        ),
+                        _ => true,
+                    })
+                    .unwrap_or_default();
+            }
+            NodeKind::Apply { .. } | NodeKind::OperatorReference(_) => return true,
+            _ => None,
+        };
+        let is_writing = match resolution {
+            Some(Resolution::Builtin(index)) => {
+                matches!(
+                    self.builtin_name(index),
+                    "TLCSet" | "TLCGetAndSet" | "_Track"
+                )
+            }
+            Some(Resolution::Definition(index)) => self.may_write_register(
+                self.definition(self.ir.definitions[index as usize]).body,
+                &None,
+                seen,
+            ),
             _ => false,
         };
         is_writing
-            || self
-                .evaluated_children(id)
+            || kind
+                .children()
                 .into_iter()
                 .any(|child| self.may_write_register(child, scope, seen))
-    }
-
-    fn may_name_write_register(
-        &self,
-        name: &Name,
-        scope: &Option<Rc<Scope>>,
-        seen: &mut HashSet<NodeId>,
-    ) -> bool {
-        let is_writer = |index| {
-            matches!(
-                self.builtin_name(index),
-                "TLCSet" | "TLCGetAndSet" | "_Track"
-            )
-        };
-        if !name.is_local {
-            return match name.resolution {
-                Resolution::Builtin(index) => is_writer(index),
-                Resolution::Definition(index) => self.may_write_register(
-                    self.definition(self.ir.definitions[index as usize]).body,
-                    &None,
-                    seen,
-                ),
-                _ => false,
-            };
-        }
-        // A name bound within what is searched is searched where it is bound.
-        let Some(found) = lookup(scope, name.text) else {
-            return false;
-        };
-        match &found.binding {
-            Binding::Slot(_) | Binding::Value { lazy: None, .. } => false,
-            Binding::Argument(argument) => {
-                self.may_write_register(argument.expression, &argument.context.scope, seen)
-            }
-            Binding::Operator(operator) => match operator.body {
-                OperatorBody::Node(body) => {
-                    self.may_write_register(body, &operator_context(operator).scope, seen)
-                }
-                OperatorBody::Builtin(index) => is_writer(index),
-            },
-            // The engine evaluates one TLC may have kept anew at each use (`compile_binding`), so
-            // what names it again declines beside a write.
-            Binding::Value {
-                lazy: Some(lazy), ..
-            } => {
-                !matches!(lazy.built, Built::Alike)
-                    || self.may_write_register(lazy.definition, &lazy.context.scope, seen)
-            }
-            Binding::Recursive { definition, .. } => {
-                self.may_write_register(*definition, &found.parent, seen)
-            }
-        }
     }
 
     fn bind_let_definitions(
@@ -6982,9 +6690,8 @@ impl<'a> Compiler<'a> {
         context: &Context,
         is_expression: bool,
         is_kept_once: bool,
-    ) -> Compiling<(Context, Vec<Rc<Argument>>, Vec<u32>)> {
+    ) -> Compiling<(Context, Vec<Rc<Argument>>)> {
         let mut kept_once = Vec::new();
-        let mut built_slots = Vec::new();
         let mut scope = context.scope.clone();
         let mut recursive = Vec::new();
         for (position, &node) in definitions.iter().enumerate() {
@@ -7045,45 +6752,13 @@ impl<'a> Compiler<'a> {
             };
             match &definition.form {
                 DefinitionForm::Function(bounds) => {
-                    let built = if !self.is_named_again(later, body, definition.name)
-                        || !definitions
-                            .iter()
-                            .chain([&body])
-                            .any(|&root| self.may_write_register(root, &scope, &mut HashSet::new()))
-                        || later.iter().chain([&body]).all(|&root| {
-                            self.is_only_function_applied(root, definition.name, &mut 0)
-                        }) {
-                        Built::Alike
-                    } else if is_kept_once {
-                        let seen = self.allocate_slot();
-                        let is_one_state = is_expression
-                            && !definitions.iter().chain([&body]).any(|&root| {
-                                self.may_reach_kind(root, &mut HashSet::new(), &|kind, _| {
-                                    matches!(
-                                        kind,
-                                        NodeKind::Prime(_)
-                                            | NodeKind::Unchanged(_)
-                                            | NodeKind::Enabled(_)
-                                            | NodeKind::AngleAction { .. }
-                                    )
-                                })
-                            });
-                        let kept = is_one_state.then(|| self.allocate_slot());
-                        built_slots.extend([seen].into_iter().chain(kept));
-                        Built::Slot { kept, seen }
-                    } else {
-                        Built::Unfollowed
-                    };
                     if definition.flags & (Definition::RECURSIVE | Definition::SELF_REFERENTIAL)
                         != 0
                     {
                         scope = bind(
                             &scope,
                             definition.name,
-                            Binding::Recursive {
-                                definition: node,
-                                built,
-                            },
+                            Binding::Recursive { definition: node },
                         );
                         continue;
                     }
@@ -7102,7 +6777,6 @@ impl<'a> Compiler<'a> {
                                 definition: node,
                                 context: definition_context,
                                 primed: RefCell::new(None),
-                                built,
                             })),
                         },
                     );
@@ -7195,7 +6869,7 @@ impl<'a> Compiler<'a> {
                 *operator.own_scope.borrow_mut() = Rc::downgrade(own);
             }
         }
-        Ok((context.with_scope(scope), kept_once, built_slots))
+        Ok((context.with_scope(scope), kept_once))
     }
 
     fn bind_arguments(
@@ -7946,9 +7620,7 @@ impl<'a> Compiler<'a> {
             },
         };
         let mut read = Vec::new();
-        self.recursions += 1;
         let settled = self.settle_operator(&created, body, &body_context, &mut read);
-        self.recursions -= 1;
         let (compiled_body, slot_start, slot_end) = match settled {
             Ok(settled) => settled,
             Err(error) => {
@@ -7981,6 +7653,7 @@ impl<'a> Compiler<'a> {
             slot_start,
             slot_end,
             None,
+            (body, &body_context.scope),
         );
         Ok(created)
     }
@@ -8035,24 +7708,26 @@ impl<'a> Compiler<'a> {
         slot_start: u32,
         slot_end: u32,
         domain: Option<Member>,
+        (node, scope): (NodeId, &Option<Rc<Scope>>),
     ) {
-        // The registers key no table: the machine empties those of the definitions that read them
-        // where they changed (`Machine::call_kept`).
-        let key_slots: Vec<u32> = key_slots
-            .iter()
-            .copied()
-            .filter(|&slot| slot != REGISTER_SLOT)
-            .collect();
         let width = key_slots.len() + footprint.vars.len() + footprint.primes.len();
         // A recursive definition without parameters that reads no variable keys no table, nor
-        // does one that may print or draw, which TLC evaluates again at each call, or that notes
-        // what a use of a LET's function built.
+        // does one that may print or draw, which TLC evaluates again at each call.
         let table = (width > 0
             && width <= MAXIMUM_MEMO_WIDTH
             && !self.options.is_memo_off
-            && !footprint.slots.contains(&PRINT_SLOT)
-            && !footprint.slots.contains(&BUILDS_SLOT))
-        .then(|| self.allocate_table(width, true));
+            && !footprint.slots.contains(&PRINT_SLOT))
+        .then_some(());
+        let reads = table
+            .filter(|_| footprint.slots.contains(&REGISTER_SLOT))
+            .map(|()| {
+                self.program.read_table_count += 1;
+                let reads = self.register_reads(node, scope);
+                (self.program.read_table_count - 1, reads)
+            });
+        let table = table
+            .filter(|_| reads.is_none())
+            .map(|()| self.allocate_table(width, true));
         let keys = footprint
             .vars
             .iter()
@@ -8063,12 +7738,145 @@ impl<'a> Compiler<'a> {
         self.program.recursives[runtime] = Some(Recursive {
             body: body.eval,
             table,
-            reads_registers: footprint.slots.contains(&REGISTER_SLOT),
+            reads,
             keys,
             slot_start,
             slot_end,
             domain,
         });
+    }
+
+    // What a recursive definition's body, compiled in a scope, reads of TLC's registers.
+    fn register_reads(&mut self, node: NodeId, scope: &Option<Rc<Scope>>) -> RegisterReads {
+        let mut found = FoundReads::default();
+        self.find_reads(node, scope, true, &mut HashSet::new(), &mut found);
+        let mut keys = Vec::new();
+        for key in &found.keys {
+            let key = match key {
+                LiteralKey::Number(number) => self.store.int(i64::from(*number)).ok(),
+                LiteralKey::Text(text) => {
+                    let units: Vec<u16> = self.text(*text).encode_utf16().collect();
+                    Some(self.store.str(&units))
+                }
+            };
+            match key.and_then(|key| builtins::get_register_key(self.store, key)) {
+                Some(key) if !keys.contains(&key) => keys.push(key),
+                Some(_) => {}
+                None => found.reads_any = true,
+            }
+        }
+        RegisterReads {
+            tells_run: found.reads_any && self.may_tell_run(),
+            keys: (!found.reads_any).then(|| keys.into()),
+            may_be_kept: !found.is_level_seen,
+        }
+    }
+
+    // `is_seen` is whether `getLevelBound` looks at the expression, which finds the level of a
+    // TLCGet it applies, and nothing in an operator's argument that is an operator.
+    fn find_reads(
+        &self,
+        node: NodeId,
+        scope: &Option<Rc<Scope>>,
+        is_seen: bool,
+        seen: &mut HashSet<(NodeId, bool)>,
+        found: &mut FoundReads,
+    ) {
+        let (id, kind) = self.node(node);
+        if !seen.insert((id, is_seen)) {
+            return;
+        }
+        let (name, args) = match kind {
+            NodeKind::Apply { name, args } => (Some(name), args.as_slice()),
+            NodeKind::Identifier(name) | NodeKind::OperatorReference(name) => (Some(name), &[][..]),
+            _ => (None, &[][..]),
+        };
+        // An operator's argument that is an operator: a reference, a LAMBDA or the bare name.
+        let is_operator = match kind {
+            NodeKind::OperatorReference(_) | NodeKind::Lambda { .. } => true,
+            NodeKind::Identifier(name) if !name.is_local => match name.resolution {
+                Resolution::Definition(index) => {
+                    let definition = self.definition(self.ir.definitions[index as usize]);
+                    matches!(&definition.form, DefinitionForm::Operator(params) if !params.is_empty())
+                }
+                Resolution::Builtin(index) => self.builtin_name(index).starts_with("TLCGet"),
+                _ => false,
+            },
+            _ => false,
+        };
+        let is_seen = is_seen && !is_operator;
+        match name {
+            // A name bound within what is searched is searched where it is bound.
+            Some(name) if name.is_local => {
+                let bound = lookup(scope, name.text);
+                match bound.as_ref().map(|bound| &bound.binding) {
+                    None | Some(Binding::Slot(_)) => {}
+                    Some(Binding::Argument(argument)) => {
+                        let scope = argument_context(argument).scope;
+                        self.find_reads(argument.expression, &scope, is_seen, seen, found);
+                    }
+                    Some(Binding::Operator(operator)) => match operator.body {
+                        OperatorBody::Node(body) => {
+                            let scope = operator_context(operator).scope;
+                            self.find_reads(body, &scope, is_seen, seen, found);
+                        }
+                        OperatorBody::Builtin(_) => found.reads_any = true,
+                    },
+                    Some(Binding::Value {
+                        lazy: Some(lazy), ..
+                    }) => {
+                        self.find_reads(lazy.definition, &lazy.context.scope, is_seen, seen, found)
+                    }
+                    Some(Binding::Value { lazy: None, .. }) => found.reads_any = true,
+                    Some(Binding::Recursive { definition }) => {
+                        self.find_reads(*definition, &bound, is_seen, seen, found)
+                    }
+                }
+            }
+            Some(name) => match name.resolution {
+                Resolution::Builtin(index)
+                    if matches!(
+                        self.builtin_name(index),
+                        "TLCGet" | "TLCGetOrDefault" | "TLCGetAndSet"
+                    ) =>
+                {
+                    found.is_level_seen |= is_seen && self.builtin_name(index) == "TLCGet";
+                    match args.first().map(|&key| self.node(key).1) {
+                        Some(NodeKind::Number(number)) => {
+                            found.keys.push(LiteralKey::Number(*number));
+                        }
+                        Some(NodeKind::String(text)) => found.keys.push(LiteralKey::Text(*text)),
+                        _ => found.reads_any = true,
+                    }
+                }
+                Resolution::Definition(index) => self.find_reads(
+                    self.definition(self.ir.definitions[index as usize]).body,
+                    &None,
+                    is_seen,
+                    seen,
+                    found,
+                ),
+                _ => {}
+            },
+            None => {
+                found.reads_any |= matches!(kind, NodeKind::Subexpression(_));
+            }
+        }
+        for child in self.evaluated_children(id) {
+            self.find_reads(child, scope, is_seen, seen, found);
+        }
+    }
+
+    // Whether the spec writes a key by which TLCGet tells of the run or of its settings, rather
+    // than reads a register.
+    fn may_tell_run(&self) -> bool {
+        self.ir.nodes.arena.iter().any(|node| {
+            matches!(node.kind, NodeKind::String(text) if matches!(
+                self.text(text),
+                "action" | "all" | "all:named" | "config" | "diameter" | "distinct" | "duration"
+                    | "generated" | "initial" | "level" | "queue" | "revision" | "spec" | "stats"
+            ))
+        })
     }
 
     fn compile_function_definition(
@@ -8119,10 +7927,9 @@ impl<'a> Compiler<'a> {
     // lazily inside, and keeps what it built for the rest of the run.
     fn materialize_recursive(&mut self, recursive: &Rc<RecursiveFunction>) -> Compiling<Compiled> {
         let Some(once) = recursive.converted else {
-            let built = self.build_recursive(recursive);
-            return self.note_built(recursive.built, built);
+            return Ok(self.build_recursive(recursive));
         };
-        if self.converting.is_none() {
+        if !self.is_converting {
             return unsupported(KEPT_LAZY_USED_AS_VALUE);
         }
         let built = self.build_recursive(recursive);
@@ -8239,16 +8046,6 @@ impl<'a> Compiler<'a> {
                 Ok(compiler.product_of(&factors))
             }
         })?;
-        // TLC evaluates the domain as it starts, which fails where it reads a register, and then
-        // keeps nothing.
-        let built = match base_scope.as_deref().map(|scope| &scope.binding) {
-            Some(Binding::Recursive {
-                built: Built::Startup { .. },
-                ..
-            }) if domain.uses_registers() => Built::Alike,
-            Some(Binding::Recursive { built, .. }) => *built,
-            _ => Built::Alike,
-        };
         let record = Rc::new(RecursiveFunction {
             entry: self.next_entry(),
             runtime: self.allocate_runtime(),
@@ -8259,7 +8056,6 @@ impl<'a> Compiler<'a> {
                 .is_some()
                 .then(|| (self.allocate_runtime(), self.allocate_slot())),
             converted,
-            built,
             assumed: RefCell::new(Footprint::default()),
             body_footprint: RefCell::new(None),
             fixed_point: Rc::new(FixedPoint {
@@ -8273,7 +8069,6 @@ impl<'a> Compiler<'a> {
             .1[index] = Some(Rc::clone(&record));
         let scope = bind_parameters(&base_scope, &params, slot);
         let body_context = outer.with_scope(scope);
-        self.recursions += 1;
         let settled = self
             .settle_function(&record, definition.body, &body_context, &mut read)
             .and_then(|settled| {
@@ -8305,7 +8100,6 @@ impl<'a> Compiler<'a> {
                 };
                 Ok((settled, element))
             });
-        self.recursions -= 1;
         let ((body, slot_start, slot_end), element) = match settled {
             Ok(settled) => settled,
             Err(error) => {
@@ -8342,6 +8136,7 @@ impl<'a> Compiler<'a> {
             slot_start,
             slot_end,
             Some(domain_member),
+            (definition.body, &body_context.scope),
         );
         if let (Some((runtime, element_slot)), Some((element, slot_start, slot_end, member))) =
             (record.element, element)
@@ -8358,6 +8153,7 @@ impl<'a> Compiler<'a> {
                 slot_start,
                 slot_end,
                 Some(member),
+                (definition.body, &body_context.scope),
             );
         }
         Ok(record)
@@ -8391,7 +8187,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         function: NodeId,
         context: &Context,
-    ) -> Compiling<Option<(Rc<RecursiveFunction>, Built)>> {
+    ) -> Compiling<Option<Rc<RecursiveFunction>>> {
         let name = match self.node(function).1 {
             NodeKind::Identifier(name) => *name,
             NodeKind::Let {
@@ -8410,13 +8206,10 @@ impl<'a> Compiler<'a> {
         };
         if let Some(found) = lookup(&context.scope, name.text) {
             return match &found.binding {
-                Binding::Recursive { definition, .. } => {
+                Binding::Recursive { definition } => {
                     let definition = *definition;
                     self.get_recursive_function(definition, context, Some(Rc::clone(&found)))
-                        .map(|recursive| {
-                            let built = recursive.built;
-                            Some((recursive, built))
-                        })
+                        .map(Some)
                 }
                 // An operator's argument that names one, which TLC passes as its lazy value.
                 Binding::Argument(argument) => {
@@ -8433,26 +8226,17 @@ impl<'a> Compiler<'a> {
         let node = self.ir.definitions[index as usize];
         let definition = self.definition(node);
         if matches!(definition.form, DefinitionForm::Operator(_)) {
-            let applied = match self.resolve_action(function, context)? {
-                Some((body, inner)) => self.get_applied_recursive_function(body, &inner)?,
-                None => None,
+            return match self.resolve_action(function, context)? {
+                Some((body, inner)) => self.get_applied_recursive_function(body, &inner),
+                None => Ok(None),
             };
-            return Ok(match (applied, self.built_from_startup(node)) {
-                (Some((recursive, _)), built @ Built::Startup { .. })
-                    if self.recursive_function_of(node, &mut Vec::new()).is_some() =>
-                {
-                    Some((recursive, built))
-                }
-                (applied, _) => applied,
-            });
         }
         if definition.flags & (Definition::RECURSIVE | Definition::SELF_REFERENTIAL) == 0 {
             return Ok(None);
         }
         let scope = self.global_function_scope(node);
-        let recursive = self.get_recursive_function(node, context, Some(scope))?;
-        let built = recursive.built;
-        Ok(Some((recursive, built)))
+        self.get_recursive_function(node, context, Some(scope))
+            .map(Some)
     }
 
     fn global_function_scope(&mut self, node: NodeId) -> Rc<Scope> {
@@ -8460,13 +8244,9 @@ impl<'a> Compiler<'a> {
             return Rc::clone(scope);
         }
         let name = self.definition(node).name;
-        let built = self.built_from_startup(node);
         let scope = Rc::new(Scope {
             name,
-            binding: Binding::Recursive {
-                definition: node,
-                built,
-            },
+            binding: Binding::Recursive { definition: node },
             parent: None,
         });
         self.global_function_scopes.insert(node, Rc::clone(&scope));

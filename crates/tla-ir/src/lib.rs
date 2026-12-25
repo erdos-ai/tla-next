@@ -1023,10 +1023,6 @@ impl Definition {
     pub const NAMED_AT_STARTUP: i32 = 4096;
     /// Startup evaluates this definition only to preserve its EXCEPT warnings; it has no other effects.
     pub const STARTUP_WARNING_ONLY: i32 = 256;
-    /// A definition without parameters that TLC takes for a constant as it starts, though it reads
-    /// a register: it does so only through an operator it passes, where
-    /// `SymbolNodeValueLookupProvider.getLevelBound` doesn't look.
-    pub const KEPT_READING_REGISTERS: i32 = 32768;
 }
 
 #[derive(Debug, Clone, PartialEq)]

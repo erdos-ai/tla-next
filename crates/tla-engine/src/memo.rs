@@ -345,20 +345,6 @@ impl MemoTable {
         self.is_enabled && self.size < self.maximum
     }
 
-    /// Forgets every entry, and the room they took.
-    pub(crate) fn restart(&mut self) {
-        if self.size == 0 || !self.is_enabled {
-            return;
-        }
-        *self = MemoTable {
-            is_kept: self.is_kept,
-            maximum: self.maximum,
-            lookups: self.lookups,
-            hits: self.hits,
-            ..MemoTable::new(self.width)
-        };
-    }
-
     fn clear(&mut self) {
         self.direct.fill(EMPTY);
         self.direct_heights.clear();
@@ -703,6 +689,68 @@ impl MemoTable {
         row[1..].copy_from_slice(keys);
         self.note_stored(slot);
         true
+    }
+}
+
+/// What a call of a recursive definition that reads TLC's registers gave.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadEntry {
+    pub value: Id,
+    pub height: u32,
+    /// When the registers it read last changed (`Registers::changes`), as it was evaluated.
+    pub changed: u64,
+    /// The evaluation it is of (`Machine::evaluation`).
+    pub evaluation: u64,
+    /// The evaluation that last read the value, after the one that was within, if it had too.
+    pub read_in: [u64; 2],
+    /// The evaluation, if any, that read an earlier value before one within it read this one.
+    pub outdated_in: u64,
+}
+
+impl ReadEntry {
+    /// Whether the evaluation that runs has read the value, and whether the one it is within
+    /// has, noting that the first does now.
+    pub fn note_read(&mut self, evaluation: u64, outer: u64) -> (bool, bool) {
+        let read = self.read_in;
+        let is_read_outside = read.contains(&outer);
+        self.read_in = [if is_read_outside { outer } else { evaluation }, evaluation];
+        (read.contains(&evaluation), is_read_outside)
+    }
+}
+
+const READ_ENTRIES: usize = 1 << 20;
+
+/// The calls of a recursive definition that reads TLC's registers, by the ids that key them.
+#[derive(Default)]
+pub(crate) struct ReadTable {
+    entries: HashMap<HeightKey, ReadEntry, BuildHasherDefault<IntegerHasher>>,
+    largest: Id,
+}
+
+impl ReadTable {
+    pub fn get(&mut self, keys: &[Id]) -> Option<&mut ReadEntry> {
+        self.entries.get_mut(&height_key(keys))
+    }
+
+    pub fn set(&mut self, keys: &[Id], entry: ReadEntry) {
+        if self.entries.len() >= READ_ENTRIES {
+            self.entries.clear();
+            self.largest = 0;
+        }
+        let held = keys.iter().copied().filter(|&key| key < GONE).max();
+        self.largest = self.largest.max(entry.value).max(held.unwrap_or(0));
+        self.entries.insert(height_key(keys), entry);
+    }
+
+    /// Forgets every entry that reads or holds an id from `bound` on, ids a store has let go of.
+    pub fn forget_from(&mut self, bound: Id) {
+        if self.largest < bound {
+            return;
+        }
+        self.entries.retain(|keys, entry| {
+            entry.value < bound && keys.0.iter().all(|&key| key >= GONE || key < bound)
+        });
+        self.largest = bound.saturating_sub(1);
     }
 }
 

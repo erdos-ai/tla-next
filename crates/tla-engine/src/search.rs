@@ -3012,6 +3012,7 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
             self.is_print_race_tracked && self.states.count() > self.expanding + 1;
         machine.is_worker_evaluating = self.is_print_race_tracked;
         self.set_expanded_current(machine);
+        machine.begin_evaluation();
         let generation = machine.begin_generation(false);
         let count = self.states.count();
         self.set_counts(machine, count, count.saturating_sub(self.expanding + 1), 1)?;
@@ -6969,6 +6970,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         search.reporter.initial_states_started();
         machine.assigned_shapes = context.assigned_shapes();
         machine.is_before_initial_state = true;
+        machine.begin_evaluation();
         let generation = machine.begin_generation(true);
         if settings.dfid.is_some() {
             let result = search.dfid_init(&mut machine, &context, &mut dfid_initial_count);
@@ -10592,6 +10594,7 @@ fn run_next(
     machine.set_slot(LEVEL_SLOT, search.level_id);
     machine.set_slot(NEXT_LEVEL_SLOT, search.next_level_id);
     machine.set_next(&vec![UNASSIGNED; current.len()]);
+    machine.begin_evaluation();
     machine.reset_assigned();
     machine.seed_random(search.states.fingerprints.get(state));
     let mut successors: Vec<Vec<Id>> = Vec::new();

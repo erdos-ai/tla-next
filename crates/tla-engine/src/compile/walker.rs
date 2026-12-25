@@ -923,7 +923,7 @@ impl<'a> Compiler<'a> {
                     return Ok(None);
                 };
                 match &found.binding {
-                    Binding::Recursive { definition, .. } => {
+                    Binding::Recursive { definition } => {
                         let definition = self.definition(*definition);
                         let DefinitionForm::Function(bounds) = &definition.form else {
                             return Ok(None);
@@ -2257,15 +2257,8 @@ impl<'a> Compiler<'a> {
             NodeKind::Let {
                 definitions, body, ..
             } => {
-                let (inner, _, slots) =
-                    self.bind_let_definitions_kept(definitions, *body, context, false, true)?;
-                let walked = self.walk(*body, walk.with_context(&inner), known, then)?;
-                if slots.is_empty() {
-                    return Ok(walked);
-                }
-                Ok(Some(step(move |machine, on_complete| {
-                    machine.clearing(&slots, |machine| run_rest(&walked, machine, on_complete))
-                })))
+                let inner = self.bind_let_definitions(definitions, *body, context, false)?;
+                self.walk(*body, walk.with_context(&inner), known, then)
             }
             NodeKind::Unchanged(expression) => {
                 // TLC evaluates UNCHANGED e of the initial predicate as an expression: e in the

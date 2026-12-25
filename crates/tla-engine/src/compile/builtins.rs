@@ -29,7 +29,7 @@ use super::{
     member, operator_context, predicate_node, reference_of, unsupported,
 };
 use crate::footprint::Footprint;
-use crate::machine::{Eval, Machine, Member, Parts, Printed, Prints};
+use crate::machine::{Eval, Machine, Member, Parts, Printed, Prints, RegisterKey};
 use crate::search::{HostRead, JsonFiles};
 
 pub(crate) const ENUMERATED_INT: &str = "enumerated Int";
@@ -5222,7 +5222,7 @@ impl Compiler<'_> {
                 }
                 // A recursive function's domain, which TLC reads without applying it.
                 if operand.slot.is_none()
-                    && let Some((recursive, _)) =
+                    && let Some(recursive) =
                         self.get_applied_recursive_function(operand.node, &operand.context)?
                 {
                     return Ok(Some(recursive.domain.clone()));
@@ -7106,13 +7106,6 @@ fn record_print(
 /// What TLCSet("pause", TRUE) prints (`TLCGetSet.TLCSet`).
 const PAUSE_PROMPT: &str = "Press enter to resume model checking.";
 
-// Where TLC keeps a register's value: under a natural number, or under a name that starts with
-// "s:".
-enum RegisterKey {
-    Numbered(usize),
-    Named(Id),
-}
-
 const SIMULATION_NOT_RUNNING: &str = "unsupported: TLCGet of a simulation's run as TLC starts";
 
 const SIMULATION_ENDLESS_COUNT: &str =
@@ -7333,7 +7326,7 @@ fn probe_register(store: &Store, key: Id) -> &'static str {
     }
 }
 
-fn get_register_key(store: &Store, key: Id) -> Option<RegisterKey> {
+pub(super) fn get_register_key(store: &Store, key: Id) -> Option<RegisterKey> {
     match store.kind_of(key) {
         KIND_INT if store.int_of(key) >= 0 => {
             Some(RegisterKey::Numbered(store.int_of(key) as usize))
@@ -7503,9 +7496,14 @@ fn set_register(
     if machine.is_probing_registers {
         return Err(Bail(PROBED_REGISTER_SET));
     }
+    let is_held = held_register(machine, key) == Some(value);
     let registers = &mut machine.registers;
     registers.writes += 1;
-    match get_register_key(&machine.store, key) {
+    let register = get_register_key(&machine.store, key);
+    if !is_held {
+        registers.note_change(register);
+    }
+    match register {
         Some(RegisterKey::Numbered(index)) => {
             if registers.numbered.len() <= index {
                 registers.numbered.resize(index + 1, None);

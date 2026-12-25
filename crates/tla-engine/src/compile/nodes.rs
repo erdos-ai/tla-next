@@ -420,10 +420,9 @@ impl Compiler<'_> {
             NodeKind::Let {
                 definitions, body, ..
             } => {
-                let (inner, kept_once, built_slots) =
+                let (inner, kept_once) =
                     self.bind_let_definitions_kept(definitions, *body, context, true, true)?;
                 let compiled = self.compile(*body, &inner)?;
-                let compiled = Self::follow_built(built_slots, compiled)?;
                 Self::keep_once(&kept_once, compiled)
             }
             NodeKind::Forall { bounds, body } => {
@@ -1824,8 +1823,7 @@ impl Compiler<'_> {
             function: applied,
             args: applied_args,
         } = self.node(function).1
-            && let Some((recursive, built)) =
-                self.get_applied_recursive_function(*applied, context)?
+            && let Some(recursive) = self.get_applied_recursive_function(*applied, context)?
             && let Some(element) = recursive.element
             && (applied_args.len() == 1 || applied_args.len() == recursive.arity)
         {
@@ -1848,8 +1846,7 @@ impl Compiler<'_> {
                     .chain(&args)
                     .map(|argument| &argument.footprint),
             )
-            .merge(&recursive.footprint())
-            .merge(&built.footprint());
+            .merge(&recursive.footprint());
             let recursive = (recursive.runtime, recursive.slot);
             let applied_args: Vec<Eval> = applied_args
                 .into_iter()
@@ -1870,14 +1867,12 @@ impl Compiler<'_> {
                         [argument] => argument(machine)?,
                         evaluators => evaluate_tuple(machine, evaluators)?,
                     };
-                    built.apply(machine, &[argument, key], |machine| {
-                        call_recursive_element(machine, recursive.1, element, argument, key)
-                    })
+                    call_recursive_element(machine, recursive.1, element, argument, key)
                 }),
                 footprint,
             ));
         }
-        if let Some((recursive, built)) = self.get_applied_recursive_function(function, context)?
+        if let Some(recursive) = self.get_applied_recursive_function(function, context)?
             && (args.len() == 1 || args.len() == recursive.arity)
         {
             let args = args
@@ -1885,8 +1880,7 @@ impl Compiler<'_> {
                 .map(|&argument| self.compile(argument, context))
                 .collect::<Compiling<Vec<Compiled>>>()?;
             let footprint = Footprint::merge_all(args.iter().map(|argument| &argument.footprint))
-                .merge(&recursive.footprint())
-                .merge(&built.footprint());
+                .merge(&recursive.footprint());
             let (runtime, slot) = (recursive.runtime, recursive.slot);
             let converted = recursive.converted;
             let can_print = context.can_print;
@@ -1910,9 +1904,7 @@ impl Compiler<'_> {
                             return Err(Bail(super::KEPT_LAZY_AFTER_STARTUP));
                         }
                     }
-                    built.apply(machine, &[value], |machine| {
-                        call_recursive_function(machine, runtime, slot, value)
-                    })
+                    call_recursive_function(machine, runtime, slot, value)
                 }),
                 footprint,
             ));

@@ -982,23 +982,6 @@ pub fn is_startup_definition(
         && crate::startup::get_definition_level_bound(environment, definition) == 0
 }
 
-/// Whether TLC takes a definition that reads a register for a constant
-/// (`IrDefinition::KEPT_READING_REGISTERS`).
-fn is_kept_reading_registers(
-    definition: &Rc<Definition>,
-    environment: &Environment,
-    facts: &DefinitionFacts,
-) -> bool {
-    let is_nullary = match &definition.kind {
-        DefinitionKind::Operator { params, .. } => params.is_empty(),
-        DefinitionKind::Function { .. } => true,
-    };
-    is_nullary
-        && !facts.is_constant_level(definition, environment)
-        && crate::startup::get_definition_level_bound(environment, definition) == 0
-        && Reach::builtins(environment, &["TLCGet", "TLCGetOrDefault"], None).definition(definition)
-}
-
 /// Whether TLC holds a definition as the value of its literal body (`IrDefinition::LITERAL`):
 /// `lookup` finds the literal's value, through the SubstInNode of an INSTANCE's copy too, so
 /// `processConstantDefns` doesn't compute the definition.
@@ -4398,10 +4381,6 @@ impl<'a> Lowering<'a> {
             .any(|copy| Rc::ptr_eq(copy, definition))
         {
             IrDefinition::CONFIGURED_SUBSTITUTE
-        } else {
-            0
-        } | if is_kept_reading_registers(definition, self.environment, &self.facts) {
-            IrDefinition::KEPT_READING_REGISTERS
         } else {
             0
         };
