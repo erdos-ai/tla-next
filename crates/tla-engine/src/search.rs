@@ -10620,9 +10620,8 @@ fn is_printed_past_initial(
     if is_printed || matches!(found.kind, ViolationKind::Deadlock { .. }) {
         return is_printed;
     }
-    let registers = std::mem::take(&mut machine.registers);
-    let _ = run_next(machine, context, search, search.expanding);
-    machine.registers = registers;
+    let _ =
+        machine.without_registers(|machine| run_next(machine, context, search, search.expanding));
     let is_late_printed = !machine.output.is_empty();
     machine.output.clear();
     is_late_printed

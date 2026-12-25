@@ -106,3 +106,59 @@ fn declines_a_recursion_whose_value_changes_within_an_evaluation() {
         std::fs::remove_dir_all(directory).expect("removed");
     }
 }
+
+// A table that fills up while an evaluation runs forgets what that evaluation read, and TLC keeps
+// it in h. Only the last invariant changes no register the forgotten calls read.
+#[test]
+fn declines_a_changed_recursion_once_its_table_forgot_what_the_evaluation_read() {
+    for (invariant, declines) in [
+        (
+            "LET h[i \\in 0..2] == S(i) IN h = h /\\ TLCSet(1, 50) /\\ Big /\\ h[1] = 5 /\\ TLCSet(1, 5)",
+            true,
+        ),
+        (
+            "S(1) = 5 /\\ TLCSet(1, 50) /\\ Big /\\ S(1) = 50 /\\ TLCSet(1, 5)",
+            true,
+        ),
+        (
+            "LET h[i \\in 0..2] == S(i) IN h = h /\\ TLCSet(2, 50) /\\ Big /\\ h[1] = 5",
+            false,
+        ),
+    ] {
+        let directory = std::env::temp_dir().join(format!(
+            "tla-next-register-room-{}-{}",
+            invariant.len(),
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("a directory");
+        std::fs::write(
+            directory.join("Room.tla"),
+            format!(
+                "---- MODULE Room ----\nEXTENDS Naturals, TLC\nVARIABLE x\nRECURSIVE S(_)\nS(n) == IF n >= 10 THEN 0 ELSE IF n = 0 THEN TLCGet(1) ELSE S(n - 1)\nBig == \\A k \\in 10..40 : S(k) = 0\nInit == x = 0 /\\ TLCSet(1, 5)\nNext == x < 3 /\\ x' = x + 1\nInv == {invariant}\n====\n"
+            ),
+        )
+        .expect("a module");
+        std::fs::write(
+            directory.join("Room.cfg"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("a configuration");
+        for entries in ["4", "16", "1000"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
+                .args(["-workers", "1", "-fp", "0", "-noGenerateSpecTE", "Room"])
+                .current_dir(&directory)
+                .env("TLA_NEXT_TEST_MEMO_ENTRIES", entries)
+                .output()
+                .expect("the binary runs");
+            let printed = [&output.stdout[..], &output.stderr[..]].concat();
+            let printed = String::from_utf8_lossy(&printed);
+            assert_eq!(
+                printed.contains("evaluated again after the register changed"),
+                declines,
+                "{invariant} with {entries}: {printed}"
+            );
+            assert!(!printed.contains("violated"), "{invariant}: {printed}");
+        }
+        std::fs::remove_dir_all(directory).expect("removed");
+    }
+}

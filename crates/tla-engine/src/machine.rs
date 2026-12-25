@@ -936,6 +936,9 @@ impl<'p> Machine<'p> {
         for table in &mut self.tables {
             table.limit(entries);
         }
+        for table in &mut self.read_tables {
+            table.limit(entries);
+        }
     }
 
     pub(crate) fn fork(&self, store: Store) -> Option<Machine<'p>> {
@@ -1730,6 +1733,16 @@ impl<'p> Machine<'p> {
         result
     }
 
+    /// Runs with TLC's registers as before any is set, and gives them back.
+    pub(crate) fn without_registers<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let registers = std::mem::take(&mut self.registers);
+        self.read_tables.fill_with(ReadTable::default);
+        let result = run(self);
+        self.registers = registers;
+        self.read_tables.fill_with(ReadTable::default);
+        result
+    }
+
     /// Begins evaluating the actions from a state, or the initial predicate, as TLC does anew.
     pub(crate) fn begin_evaluation(&mut self) {
         self.evaluations += 1;
@@ -1783,6 +1796,19 @@ impl<'p> Machine<'p> {
         let height = self.reached_below(reached);
         let mut read_in = [evaluation; 2];
         let mut outdated_in = NO_EVALUATION;
+        if known.is_none() {
+            // The run's counts change without a register's change.
+            let since = if reads.tells_run { u64::MAX } else { changed };
+            let table = &self.read_tables[*table];
+            if table.may_have_read(evaluation, since)
+                || reads.may_be_kept && table.may_have_held(since)
+            {
+                return Err(Bail(REGISTER_CHANGED));
+            }
+            if table.may_have_read(outer, since) {
+                outdated_in = outer;
+            }
+        }
         if let Some((known, (is_read, is_read_outside))) = known {
             read_in = known.read_in;
             outdated_in = known.outdated_in;
@@ -1809,6 +1835,7 @@ impl<'p> Machine<'p> {
                     read_in,
                     outdated_in,
                 },
+                [evaluation, outer],
             );
         }
         value
