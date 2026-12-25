@@ -1,7 +1,7 @@
 //! Ported from Z3 (src/model/model_macro_solver.cpp, src/ast/macros/macro_util.cpp,
 //! src/ast/func_decl_dependencies.cpp), MIT license.
 
-use std::collections::{HashMap, HashSet};
+use prove_decide::{IntMap, IntSet};
 
 use prove_num::Rational;
 
@@ -28,7 +28,7 @@ pub struct CondMacro {
     pub weight: u32,
 }
 
-pub type Infos = HashMap<Expr, QuantifierInfo>;
+pub type Infos = IntMap<Expr, QuantifierInfo>;
 
 fn get_info(infos: &Infos, quantifier: Expr) -> Result<&QuantifierInfo, SmtError> {
     infos
@@ -77,7 +77,7 @@ fn is_macro_head(m: &AstManager, expr: Expr, num_decls: usize) -> bool {
     if !is_user_app(m, expr) || m.get_num_args(expr) != num_decls {
         return false;
     }
-    let mut seen = HashSet::new();
+    let mut seen = IntSet::default();
     for arg_index in 0..m.get_num_args(expr) {
         let arg = m.get_arg(expr, arg_index);
         if m.kinds[arg as usize] != KIND_VAR {
@@ -95,7 +95,7 @@ fn is_quasi_macro_head(m: &AstManager, expr: Expr, num_decls: usize) -> bool {
     if !is_user_app(m, expr) || m.get_num_args(expr) < num_decls {
         return false;
     }
-    let mut found = HashSet::new();
+    let mut found = IntSet::default();
     for arg_index in 0..m.get_num_args(expr) {
         let arg = m.get_arg(expr, arg_index);
         if m.kinds[arg as usize] == KIND_VAR {
@@ -126,7 +126,7 @@ fn get_hint_head_vars(m: &AstManager, expr: Expr) -> Vec<Expr> {
 }
 
 fn is_vars_of_subset(m: &AstManager, expr: Expr, vars: &[Expr]) -> bool {
-    let mut visited = HashSet::new();
+    let mut visited = IntSet::default();
     let mut todo = vec![expr];
     while let Some(current) = todo.pop() {
         if m.is_ground(current) || !visited.insert(current) {
@@ -394,7 +394,7 @@ impl Collector<'_> {
         }
         let (extra_cond, new_head) = m.with_temporaries_keeping(
             |m| {
-                let mut seen = HashSet::new();
+                let mut seen = IntSet::default();
                 let mut new_args = Vec::new();
                 let mut new_conds = Vec::new();
                 let mut next_var_index = self.num_decls as i32;
@@ -631,7 +631,7 @@ enum MacroSolver {
 struct Solve<'a> {
     model: &'a ProtoModelRef,
     infos: &'a mut Infos,
-    dependencies: HashMap<Decl, OrderedSet<Decl>>,
+    dependencies: IntMap<Decl, OrderedSet<Decl>>,
     force_template: i32,
 }
 
@@ -702,7 +702,7 @@ const GREEDY_MAX_DEPTH: usize = 10;
 
 struct HintSearch<'a> {
     infos: &'a mut Infos,
-    forbidden: HashSet<Decl>,
+    forbidden: IntSet<Decl>,
     q_f: OrderedMap<Decl, OrderedSet<Expr>>,
     q_f_def: OrderedMap<Decl, OrderedMap<Expr, OrderedSet<Expr>>>,
     satisfied: OrderedSet<Expr>,
@@ -712,7 +712,7 @@ struct HintSearch<'a> {
 
 impl HintSearch<'_> {
     fn is_cyclic(&self, m: &AstManager) -> bool {
-        let mut acyclic = HashSet::new();
+        let mut acyclic = IntSet::default();
         loop {
             let size = acyclic.len();
             if size == self.fs.len() {
@@ -729,8 +729,8 @@ impl HintSearch<'_> {
         }
     }
 
-    fn is_acyclic(&self, m: &AstManager, acyclic: &HashSet<Decl>, def: Expr) -> bool {
-        let mut visited = HashSet::new();
+    fn is_acyclic(&self, m: &AstManager, acyclic: &IntSet<Decl>, def: Expr) -> bool {
+        let mut visited = IntSet::default();
         let mut todo = vec![def];
         while let Some(current) = todo.pop() {
             if !visited.insert(current) {
@@ -833,7 +833,7 @@ fn hint_macro_solver(
     qs: &[Expr],
     new_qs: &mut Vec<Expr>,
 ) -> Result<bool, SmtError> {
-    let mut forbidden: HashSet<Decl> = HashSet::new();
+    let mut forbidden: IntSet<Decl> = IntSet::default();
     let mut current = qs.to_vec();
     let mut qcandidates: Vec<Expr> = Vec::new();
     loop {
@@ -913,7 +913,7 @@ fn hint_macro_solver(
 
 fn collect_ng_func_decls(m: &AstManager, expr: Expr) -> OrderedSet<Decl> {
     let mut decls = OrderedSet::new();
-    let mut visited = HashSet::new();
+    let mut visited = IntSet::default();
     let mut todo = vec![(expr, false)];
     while let Some((current, expanded)) = todo.pop() {
         if expanded {
@@ -939,8 +939,8 @@ enum Color {
     Closed,
 }
 
-fn is_cycle(dependencies: &HashMap<Decl, OrderedSet<Decl>>, root: Decl) -> bool {
-    let mut colors = HashMap::new();
+fn is_cycle(dependencies: &IntMap<Decl, OrderedSet<Decl>>, root: Decl) -> bool {
+    let mut colors = IntMap::default();
     let mut todo = vec![(root, false)];
     while let Some((current, expanded)) = todo.pop() {
         if expanded {
@@ -1037,7 +1037,7 @@ fn non_auf_macro_solver(
             }
         }
     }
-    let mut removed = HashSet::new();
+    let mut removed = IntSet::default();
     let full: Vec<(Decl, CondMacro, Expr)> = full_macros
         .iter()
         .map(|(decl, (macro_, quantifier))| (*decl, *macro_, *quantifier))
@@ -1110,7 +1110,7 @@ pub fn solve_macros(
     let mut solve = Solve {
         model,
         infos,
-        dependencies: HashMap::new(),
+        dependencies: IntMap::default(),
         force_template,
     };
     let after_simple = run_macro_solver(m, &mut solve, MacroSolver::Simple, qs, &mut residue)?;
@@ -1128,7 +1128,7 @@ mod tests {
 
     #[test]
     fn detects_a_back_edge_in_deep_shared_macro_dependencies() {
-        let mut dependencies = HashMap::new();
+        let mut dependencies = IntMap::default();
         for decl in 0..8_192 {
             let mut children = OrderedSet::new();
             children.insert(decl + 1);

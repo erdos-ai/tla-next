@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/smt/theory_lra.cpp), MIT license, see z3-license.txt.
 
-use std::collections::HashMap;
+use prove_decide::IntMap;
 
 use prove_num::{Int, Rational};
 
@@ -530,7 +530,7 @@ impl Context {
     }
 
     fn lra_init_left_side(&mut self, vars: &[i32], coeffs: &[Rational]) -> Vec<(usize, Rational)> {
-        let mut sums: HashMap<i32, Rational> = HashMap::new();
+        let mut sums: IntMap<i32, Rational> = IntMap::default();
         for (index, th_var) in vars.iter().enumerate() {
             let sum = sums
                 .get(th_var)

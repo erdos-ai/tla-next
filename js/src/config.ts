@@ -1,6 +1,6 @@
-import { type NodeValue, readGraph } from "./engine/graph";
-import { getParserAddon } from "./engine/native";
-import { TlaConfigError } from "./errors";
+import { type NodeValue, readGraph } from "./engine/graph.js";
+import { getParserAddon } from "./engine/native.js";
+import { TlaConfigError } from "./errors.js";
 
 export type ConfigValue =
   | { kind: "Number"; value: number }

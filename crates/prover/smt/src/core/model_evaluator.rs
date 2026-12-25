@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/model/model_evaluator.cpp), MIT license.
 
-use std::collections::HashSet;
+use prove_decide::IntSet;
 
 use prove_num::Rational;
 
@@ -387,7 +387,7 @@ fn contains_redex(m: &AstManager, expr: Expr) -> Result<bool, SmtError> {
     if m.kinds[expr as usize] != KIND_APP || m.get_num_args(expr) == 0 {
         return Ok(false);
     }
-    let mut visited = HashSet::new();
+    let mut visited = IntSet::default();
     let mut todo = vec![expr];
     while let Some(current) = todo.pop() {
         if !visited.insert(current) {

@@ -41,7 +41,8 @@ struct PairHasher(u64);
 
 impl Hasher for PairHasher {
     fn finish(&self) -> u64 {
-        self.0
+        // The product's low bits, which pick a bucket, say nothing of the pair's high half.
+        self.0 ^ (self.0 >> 32)
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -89,14 +90,13 @@ impl Shapes {
 
     // TLC compares a function over an interval with another by its keys only where they are
     // integers, failing at a model value, which the store's order passes: so no class mixes
-    // untyped model values with other keys than model values.
+    // untyped model values with integers among its keys.
     fn name_function(&mut self, keys: Shape, values: Shape) -> Shape {
         if keys == NONE || values == NONE {
             return NONE;
         }
         if let Some(&Term::WithUntyped(inner)) = self.term(keys)
-            && inner != BOTTOM
-            && !matches!(self.term(inner), Some(Term::Model(_)))
+            && inner == INT
         {
             return NONE;
         }
@@ -210,8 +210,23 @@ impl Shapes {
                 let values = self.join(left_values, right_values);
                 self.name_function(keys, values)
             }
+            // The store holds a function over 1..n as a tuple.
+            (Term::Sequence(inner), Term::Function(keys, values))
+            | (Term::Function(keys, values), Term::Sequence(inner)) => {
+                self.join_tuple(&[inner], keys, values)
+            }
+            (Term::Tuple(tuple), Term::Function(keys, values))
+            | (Term::Function(keys, values), Term::Tuple(tuple)) => {
+                self.join_tuple(&tuple, keys, values)
+            }
             _ => NONE,
         }
+    }
+
+    fn join_tuple(&mut self, tuple: &[Shape], keys: Shape, values: Shape) -> Shape {
+        let keys = self.join(keys, INT);
+        let values = self.join_all(values, tuple);
+        self.name_function(keys, values)
     }
 
     fn join_all(&mut self, start: Shape, shapes: &[Shape]) -> Shape {
@@ -301,6 +316,18 @@ impl Store {
         Some(self.shapes.join(element, elements)).filter(|&joined| joined != NONE)
     }
 
+    /// The class of the elements of every set in a set of sets, where they have one.
+    pub(super) fn shape_in_sets(&mut self, sets: Id) -> Option<Shape> {
+        let shape = self.shape_of(sets);
+        let Some(&Term::Set(inner)) = self.shapes.term(shape) else {
+            return None;
+        };
+        match self.shapes.term(inner) {
+            Some(&Term::Set(elements)) => Some(elements),
+            _ => None,
+        }
+    }
+
     pub(super) fn note_set_shape(&mut self, set: Id, elements: Shape) {
         let index = set as usize;
         if self.shapes.of_value.len() <= index {
@@ -309,6 +336,32 @@ impl Store {
         if self.shapes.of_value[index] == UNKNOWN {
             self.shapes.of_value[index] = self.shapes.name(Term::Set(elements));
         }
+    }
+
+    /// Whether any two keys of the functions compare without failing.
+    pub(super) fn are_keys_comparable(&mut self, functions: &[Id]) -> bool {
+        let mut joined = BOTTOM;
+        for &function in functions {
+            let meta = *self.meta(function);
+            if meta.kind == KIND_TUPLE && meta.size > 0 {
+                joined = self.shapes.join(joined, INT);
+                continue;
+            }
+            for index in 0..meta.size as usize {
+                let key = self.shape_of(self.word(meta.payload as usize + index));
+                joined = self.shapes.join(joined, key);
+                if joined == NONE {
+                    return false;
+                }
+            }
+        }
+        joined != NONE
+    }
+
+    /// Whether no comparison of two of a set's elements can fail, and so none of two of its subsets.
+    pub fn is_set_comparable(&mut self, set: Id) -> bool {
+        let shape = self.shape_of(set);
+        matches!(self.shapes.term(shape), Some(Term::Set(_)))
     }
 
     pub(super) fn is_key_comparable(&mut self, block: Id, key: Id) -> bool {

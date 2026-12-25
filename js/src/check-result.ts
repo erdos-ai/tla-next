@@ -1,4 +1,4 @@
-import type { NativeCheckOutcome } from "./engine/native";
+import type { NativeCheckOutcome } from "./engine/native.js";
 
 export type CheckStatus =
   | "success"

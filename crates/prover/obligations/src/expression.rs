@@ -1409,12 +1409,121 @@ pub fn map_children(expression: &Expr, map: &mut dyn FnMut(&Expr) -> Result<Expr
     )
 }
 
-pub fn get_children(expression: &Expr) -> Vec<Expr> {
+fn get_defn_body(definition: &Defn) -> Option<&Expr> {
+    match &definition.core {
+        DefnCore::Operator { body, .. } | DefnCore::Bpragma { body, .. } => Some(body),
+        DefnCore::Recursive { .. } | DefnCore::Instance { .. } => None,
+    }
+}
+
+/// The expression `map_hyp` maps with `Hyps::All`.
+pub fn get_hyp_expression(hyp: &Hyp) -> Option<&Expr> {
+    match &hyp.core {
+        HypCore::Fresh { domain, .. } => domain.as_ref(),
+        HypCore::Flex { .. } => None,
+        HypCore::Defn { definition, .. } => get_defn_body(definition),
+        HypCore::Fact { expression, .. } => Some(expression),
+    }
+}
+
+/// The expressions `map_children` maps, in its order.
+pub fn get_children(expression: &Expr) -> Vec<&Expr> {
     let mut children = Vec::new();
-    let _ = map_children(expression, &mut |inner| {
-        children.push(inner.clone());
-        Ok(inner.clone())
-    });
+    match &expression.core {
+        ExprCore::Ix { .. }
+        | ExprCore::Internal { .. }
+        | ExprCore::Opaque { .. }
+        | ExprCore::String { .. }
+        | ExprCore::Num { .. }
+        | ExprCore::At { .. } => {}
+        ExprCore::Lambda { body: child, .. }
+        | ExprCore::Tquant { body: child, .. }
+        | ExprCore::With {
+            expression: child, ..
+        }
+        | ExprCore::Dot {
+            expression: child, ..
+        }
+        | ExprCore::Parens {
+            expression: child, ..
+        } => children.push(child),
+        ExprCore::Sequent { sequent } => {
+            children.extend(sequent.context.iter().filter_map(get_hyp_expression));
+            children.push(&sequent.active);
+        }
+        ExprCore::Let { definitions, body } => {
+            children.extend(definitions.iter().filter_map(get_defn_body));
+            children.push(body);
+        }
+        ExprCore::Quant { bounds, body, .. }
+        | ExprCore::Fcn { bounds, body }
+        | ExprCore::SetOf {
+            element: body,
+            bounds,
+        } => {
+            children.extend(bounds.iter().filter_map(|bound| match &bound.domain {
+                BoundDomain::Domain(domain) => Some(domain),
+                BoundDomain::Ditto | BoundDomain::NoDomain => None,
+            }));
+            children.push(body);
+        }
+        ExprCore::Choose { domain, body, .. } => children.extend(domain.iter().chain([body])),
+        ExprCore::SetSt { domain, body, .. } => children.extend([domain, body]),
+        ExprCore::Bang {
+            expression: inner,
+            selectors,
+        } => {
+            for selector in selectors {
+                if let Selector::Instance(args) | Selector::Label { args, .. } = selector {
+                    children.extend(args);
+                }
+            }
+            children.push(inner);
+        }
+        ExprCore::Apply {
+            operator: function,
+            args,
+        }
+        | ExprCore::FcnApp { function, args } => children.extend(args.iter().chain([function])),
+        ExprCore::If {
+            condition,
+            consequent,
+            alternative,
+        } => children.extend([alternative, consequent, condition]),
+        ExprCore::List { items, .. }
+        | ExprCore::SetEnum { elements: items }
+        | ExprCore::Tuple { elements: items }
+        | ExprCore::Product { factors: items } => children.extend(items),
+        ExprCore::Arrow { domain, range } => children.extend([range, domain]),
+        ExprCore::Rect { fields } | ExprCore::Record { fields } => {
+            children.extend(fields.iter().map(|field| &field.value));
+        }
+        ExprCore::Except { function, specs } => {
+            for spec in specs {
+                children.push(&spec.value);
+                children.extend(spec.trail.iter().filter_map(|point| match point {
+                    ExceptPoint::Apply(key) => Some(key),
+                    ExceptPoint::Dot(_) => None,
+                }));
+            }
+            children.push(function);
+        }
+        ExprCore::Sub {
+            action, subscript, ..
+        }
+        | ExprCore::Tsub {
+            action, subscript, ..
+        }
+        | ExprCore::Fair {
+            action, subscript, ..
+        } => children.extend([subscript, action]),
+        ExprCore::Case { arms, other } => {
+            children.extend(other);
+            for arm in arms {
+                children.extend([&arm.body, &arm.condition]);
+            }
+        }
+    }
     children
 }
 
@@ -1462,6 +1571,24 @@ impl<Key, Value: Clone> Default for IdentityCache<Key, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn children_are_those_map_children_maps() -> Result<()> {
+        for expression in crate::substitution::tests::everything() {
+            let mut mapped = Vec::new();
+            map_children(&expression, &mut |inner| {
+                mapped.push(Rc::as_ptr(inner));
+                Ok(inner.clone())
+            })?;
+            let children = get_children(&expression);
+            assert_eq!(
+                children.into_iter().map(Rc::as_ptr).collect::<Vec<_>>(),
+                mapped,
+                "{expression:?}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn context_map_shares_prefixes_and_frees_them_when_dropped() -> Result<()> {

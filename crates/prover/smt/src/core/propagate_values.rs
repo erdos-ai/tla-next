@@ -1,7 +1,7 @@
 //! Ported from Z3 (src/tactic/core/propagate_values_tactic.cpp, src/ast/shared_occs.cpp), MIT
 //! license.
 
-use std::collections::HashSet;
+use prove_decide::IntSet;
 
 use crate::core::ast::{AstManager, Expr, KIND_APP, KIND_QUANTIFIER, OP_EQ};
 use crate::core::goal::Goal;
@@ -11,9 +11,9 @@ use crate::util::ordered_map::OrderedMap;
 
 const MAX_ROUNDS: usize = 4;
 
-fn get_shared_occs(m: &AstManager, forms: &[Expr]) -> Result<HashSet<Expr>, SmtError> {
-    let mut visited = HashSet::new();
-    let mut shared = HashSet::new();
+fn get_shared_occs(m: &AstManager, forms: &[Expr]) -> Result<IntSet<Expr>, SmtError> {
+    let mut visited = IntSet::default();
+    let mut shared = IntSet::default();
     let mut todo = forms.to_vec();
     while let Some(expr) = todo.pop() {
         m.limit.check_time()?;
@@ -33,7 +33,7 @@ fn get_shared_occs(m: &AstManager, forms: &[Expr]) -> Result<HashSet<Expr>, SmtE
 
 struct PropagateValues {
     rewriter: Rewriter,
-    occs: HashSet<Expr>,
+    occs: IntSet<Expr>,
     is_modified: bool,
 }
 

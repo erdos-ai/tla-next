@@ -1,7 +1,8 @@
 //! Ported from Z3 (src/smt/smt_model_checker.cpp), MIT license.
 
-use std::collections::HashMap;
 use std::mem;
+
+use prove_decide::IntMap;
 
 use prove_decide::Limits;
 
@@ -147,7 +148,7 @@ pub struct ModelChecker {
     iteration_index: u32,
     new_instances: Vec<Instance>,
     pinned_exprs: RefVector,
-    value2expr: Option<HashMap<Expr, Expr>>,
+    value2expr: Option<IntMap<Expr, Expr>>,
     fresh_exprs: Vec<Expr>,
     aux: Option<Box<AuxContext>>,
 }
@@ -173,9 +174,9 @@ impl ModelChecker {
         &mut self,
         context: &Context,
         root2value: &OrderedMap<EnodeId, Expr>,
-    ) -> &HashMap<Expr, Expr> {
+    ) -> &IntMap<Expr, Expr> {
         self.value2expr.get_or_insert_with(|| {
-            let mut value2expr = HashMap::new();
+            let mut value2expr = IntMap::default();
             for (root, value) in root2value.iter() {
                 let node = ModelChecker::get_eq_enode_with_min_gen(context, *root);
                 let owner = context.node(node).owner;

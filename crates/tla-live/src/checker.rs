@@ -377,8 +377,8 @@ struct SpillBudget {
 }
 
 pub struct Checker {
-    terms: Terms,
-    solutions: Vec<Solution>,
+    terms: Arc<Terms>,
+    solutions: Arc<[Solution]>,
     behaviors: Vec<Behavior>,
     #[cfg(not(target_arch = "wasm32"))]
     spill: Option<SpillBudget>,
@@ -407,8 +407,13 @@ struct Effects {
 }
 
 impl Checker {
-    pub fn new(mut terms: Terms, formula: TermId) -> Result<Self, Declined> {
+    #[cfg(test)]
+    fn new(mut terms: Terms, formula: TermId) -> Result<Self, Declined> {
         let solutions = terms.solutions(formula)?;
+        Ok(Self::of(Arc::new(terms), solutions.into()))
+    }
+
+    pub fn of(terms: Arc<Terms>, solutions: Arc<[Solution]>) -> Self {
         let mut action_ids: HashMap<TermId, usize> = HashMap::new();
         let mut behaviors: Vec<Behavior> = Vec::with_capacity(solutions.len());
         for (position, solution) in solutions.iter().enumerate() {
@@ -465,7 +470,7 @@ impl Checker {
             behavior.action_mask = steps.mask(behavior.action_ids.iter().copied());
         }
         let needed = steps.mask(0..action_ids.len());
-        Ok(Self {
+        Self {
             terms,
             solutions,
             behaviors,
@@ -492,7 +497,7 @@ impl Checker {
             unanswered: Cell::new(None),
             global,
             at: Cell::new((false, 0, 0)),
-        })
+        }
     }
 
     pub fn configure_spill(&mut self, spill: &SpillTo) {
@@ -932,30 +937,6 @@ impl Checker {
         Ok(())
     }
 
-    pub(crate) fn initially_read(&self) -> Vec<u32> {
-        let mut atoms = Vec::new();
-        let mut pending: Vec<TermId> = (0..self.behaviors.len())
-            .filter_map(|behavior| self.tableau(behavior))
-            .flat_map(|tableau| {
-                tableau.nodes[..tableau.initial_count]
-                    .iter()
-                    .flat_map(|node| node.state_predicates.iter().copied())
-            })
-            .collect();
-        while let Some(term) = pending.pop() {
-            match self.terms.kind(term) {
-                Kind::State(atom) | Kind::Enabled(atom) => atoms.push(atom),
-                Kind::Action { atom, enabled } => {
-                    atoms.extend([Some(atom), enabled].into_iter().flatten())
-                }
-                _ => pending.extend_from_slice(self.terms.children(term)),
-            }
-        }
-        atoms.sort_unstable();
-        atoms.dedup();
-        atoms
-    }
-
     fn tableau(&self, behavior: usize) -> Option<&Tableau> {
         self.solutions[self.behaviors[behavior].solution]
             .tableau
@@ -1093,7 +1074,7 @@ impl Checker {
         tableau_node.particle.is_empty() && tableau_node.successors == [node]
     }
 
-    fn may_accept(&self) -> bool {
+    pub(crate) fn may_accept(&self) -> bool {
         (0..self.behaviors.len()).any(|behavior| {
             self.has_empty_model(behavior)
                 && (0..self.tableau_size(behavior) as u32)

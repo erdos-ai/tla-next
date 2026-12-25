@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/smt/smt_quantifier.cpp), MIT license, see z3-license.txt.
 
-use std::collections::HashMap;
+use prove_decide::IntMap;
 
 use crate::core::ast::{AstManager, Expr};
 use crate::core::context::{
@@ -27,7 +27,7 @@ pub(crate) struct Mbqi {
 
 pub struct DefaultQuantifierManager {
     pub quantifiers: Vec<Expr>,
-    generations: HashMap<Expr, u32>,
+    generations: IntMap<Expr, u32>,
     pub(crate) qi_queue: QiQueue,
     mam: Mam,
     lazy_mam: Mam,
@@ -51,7 +51,7 @@ impl DefaultQuantifierManager {
         };
         DefaultQuantifierManager {
             quantifiers: Vec::new(),
-            generations: HashMap::new(),
+            generations: IntMap::default(),
             qi_queue,
             mam: Mam::new(),
             lazy_mam: Mam::new(),

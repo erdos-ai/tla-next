@@ -1,7 +1,8 @@
 //! Ported from Z3 (src/smt/theory_lra.cpp), MIT license, see z3-license.txt.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
+use prove_decide::IntSet;
 use prove_num::Rational;
 
 use crate::core::ast::{
@@ -55,7 +56,7 @@ impl Context {
             return;
         }
         let mut by_value: HashMap<(bool, Impq), i32> = HashMap::new();
-        let mut tmp_var_set: HashSet<i32> = HashSet::new();
+        let mut tmp_var_set: IntSet<i32> = IntSet::default();
         let mut columns = Vec::new();
         for th_var in 0..self.lra().get_num_vars() as i32 {
             if !self.lra_is_relevant_and_shared(self.theory_get_enode(th_var)) {
@@ -282,7 +283,7 @@ impl Context {
             return true;
         }
         for parent in &self.node(root).parents {
-            let family = self.m.get_family(self.node(*parent).owner);
+            let family = self.m.get_family(self.node(parent.node).owner);
             if family != FAMILY_ARITH && family != FAMILY_BASIC {
                 return true;
             }
@@ -307,7 +308,7 @@ impl Context {
         self.node(root)
             .parents
             .iter()
-            .any(|parent| self.lra_is_underspecified(self.node(*parent).owner))
+            .any(|parent| self.lra_is_underspecified(self.node(parent.node).owner))
     }
 
     fn lra_is_underspecified(&self, expr: Expr) -> bool {

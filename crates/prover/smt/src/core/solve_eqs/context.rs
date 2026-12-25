@@ -1,6 +1,6 @@
 //! Contextual equation collection in solve_eqs_tactic.cpp.
 
-use std::collections::HashSet;
+use prove_decide::IntSet;
 
 use super::{Equations, available, occurs};
 use crate::core::ast::{AstManager, Expr, KIND_QUANTIFIER, OP_EQ, OP_OR};
@@ -25,9 +25,9 @@ fn flatten(m: &mut AstManager, form: Expr, is_and: bool) -> Result<RefVector, Sm
 }
 
 // mark_occurs visits quantifier bodies and skips their patterns.
-fn mark_occurs(m: &AstManager, goal: &Goal, var: Expr) -> Result<HashSet<Expr>, SmtError> {
-    let mut occurs = HashSet::from([var]);
-    let mut visited = HashSet::from([var]);
+fn mark_occurs(m: &AstManager, goal: &Goal, var: Expr) -> Result<IntSet<Expr>, SmtError> {
+    let mut occurs = IntSet::from_iter([var]);
+    let mut visited = IntSet::from_iter([var]);
     let mut todo: Vec<_> = goal.forms.items.iter().map(|&form| (form, false)).collect();
     while let Some((expr, exiting)) = todo.pop() {
         if visited.contains(&expr) {
@@ -55,8 +55,8 @@ fn mark_occurs(m: &AstManager, goal: &Goal, var: Expr) -> Result<HashSet<Expr>, 
 
 struct Compatibility {
     eq: Expr,
-    marked: HashSet<Expr>,
-    compatible: HashSet<Expr>,
+    marked: IntSet<Expr>,
+    compatible: IntSet<Expr>,
     all: bool,
 }
 
@@ -108,7 +108,7 @@ fn compatible(
     let mut check = Compatibility {
         eq,
         marked: mark_occurs(m, goal, var)?,
-        compatible: HashSet::new(),
+        compatible: IntSet::default(),
         all: false,
     };
     for (i, &form) in goal.forms.items.iter().enumerate() {
@@ -140,7 +140,7 @@ fn compatible(
 struct HoistNnf<'a> {
     goal: &'a Goal,
     index: usize,
-    marked: HashSet<Expr>,
+    marked: IntSet<Expr>,
     eqs: &'a mut Equations,
 }
 
@@ -196,7 +196,7 @@ pub(super) fn collect_hoist(
     let mut nnf = HoistNnf {
         goal,
         index: 0,
-        marked: HashSet::new(),
+        marked: IntSet::default(),
         eqs,
     };
     for (idx, &form) in goal.forms.items.iter().enumerate() {
