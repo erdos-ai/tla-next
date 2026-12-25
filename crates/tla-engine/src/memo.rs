@@ -174,6 +174,8 @@ impl MemoTable {
     /// A table most of whose entries' evaluations made recursive calls.
     pub(crate) fn deep(width: usize) -> MemoTable {
         let mut table = MemoTable::new(width);
+        // Its first key is the value of a name, which many entries may share.
+        table.can_cluster = false;
         if width > 2 {
             table.has_row_heights = true;
             table.wide = vec![EMPTY; INITIAL_CAPACITY * table.stride()];
@@ -901,6 +903,19 @@ mod tests {
             }
             assert_eq!(most, 3_000, "width {width}");
         }
+    }
+
+    #[test]
+    fn a_deep_table_finds_entries_that_share_their_first_key_in_a_few_steps() {
+        let mut table = MemoTable::deep(3);
+        let mut most = 0;
+        for key in 0..3_000 {
+            assert_eq!(table.find(&[7, key, 1]).0, EMPTY);
+            table.set_with_height(&[7, key, 1], key, 1);
+            assert_eq!(table.find(&[7, key, 1]), (key, 1));
+            most = most.max(table.probes);
+        }
+        assert!(most < 30_000, "{most}");
     }
 
     #[test]
