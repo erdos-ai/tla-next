@@ -89,7 +89,7 @@ const MODEST_BUILTINS: [&str; 19] = [
 
 const CHEAP_NODES: u32 = 24;
 const MODEST_NODES: u32 = 200;
-const MODEST_LOOPS: u32 = 2;
+const MODEST_LOOPS: u32 = 3;
 const MODEST_INTERVAL: i32 = 64;
 const DEEPEST: u32 = 64;
 
@@ -145,7 +145,7 @@ impl Compiler<'_> {
     }
 
     /// Whether evaluating an expression takes no more than going a few times through what the
-    /// state and the constants hold, in loops no more than two deep: it calls no recursion, and
+    /// state and the constants hold, in loops no more than three deep: it calls no recursion, and
     /// builds and searches no set of subsets, of sequences or of functions, and no long interval.
     pub(super) fn is_modest(&self, node: NodeId, context: &Context) -> bool {
         self.spend_modestly(node, context, MODEST_LOOPS, &mut { MODEST_NODES })
