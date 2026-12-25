@@ -5,7 +5,9 @@ use std::mem;
 use std::rc::Rc;
 
 use crate::core::asserted_formulas::AssertedFormulas;
-use crate::core::ast::{AstManager, Decl, Expr, FAMILY_ARITH, KIND_APP, KIND_QUANTIFIER, KIND_VAR};
+use crate::core::ast::{
+    AstManager, Decl, Expr, FAMILY_ARITH, KIND_APP, KIND_QUANTIFIER, KIND_VAR, OP_EQ,
+};
 use crate::core::case_split_queue::{CaseSplitContext, CaseSplitQueue};
 use crate::core::cg_table::{CgTable, get_congruence_justification, is_congruent};
 use crate::core::clause::{
@@ -14,7 +16,9 @@ use crate::core::clause::{
 use crate::core::conflict_resolution::ConflictResolution;
 use crate::core::dyn_ack::DynAckManager;
 use crate::core::e_matching::MamClosure;
-use crate::core::enode::{Enode, EnodeId, Enodes, EqJustification, Justification, Justifications};
+use crate::core::enode::{
+    Enode, EnodeId, Enodes, EqJustification, Justification, Justifications, Parent,
+};
 use crate::core::internalizer::{
     BV_ENODE, BV_EQ, BV_PHASE, BV_PHASE_AVAILABLE, BV_QUANTIFIER, BV_THEORY, BV_TRUE_FIRST,
     UNDO_ADD_EQ, UNDO_TH_VAR,
@@ -834,9 +838,9 @@ impl Context {
     fn push_new_th_diseqs(&mut self, root: EnodeId, th_var: i32) -> Result<(), SmtError> {
         let mut index = 0;
         while index < self.node(root).parents.len() {
-            let parent = self.node(root).parents[index];
+            let Parent { node: parent, decl } = self.node(root).parents[index];
             index += 1;
-            if !self.node(parent).is_eq() {
+            if decl != OP_EQ {
                 continue;
             }
             let literal = mk_literal(self.get_bool_var(self.node(parent).owner)?, false);
@@ -981,7 +985,7 @@ impl Context {
     fn remove_parents_from_cg_table(&mut self, r1: EnodeId) {
         let mut index = 0;
         while index < self.node(r1).parents.len() {
-            let parent = self.node(r1).parents[index];
+            let parent = self.node(r1).parents[index].node;
             index += 1;
             if self.node(parent).is_marked()
                 || !self.enode_arena.is_cgr(parent)
@@ -1010,7 +1014,7 @@ impl Context {
     ) -> Result<(), SmtError> {
         let mut index = 0;
         while index < self.node(r1).parents.len() {
-            let parent = self.node(r1).parents[index];
+            let parent = self.node(r1).parents[index].node;
             index += 1;
             if !self.node(parent).is_marked() {
                 continue;
@@ -1039,7 +1043,7 @@ impl Context {
                 }
             }
             if !self.node(parent).is_cgc_enabled() {
-                self.node_mut(r2).add_parent(parent);
+                self.enode_arena.add_parent(r2, parent);
                 continue;
             }
             let parent_generation = if self.node(parent).is_eq() {
@@ -1053,7 +1057,7 @@ impl Context {
             let congruent = self.cg_table.insert(&self.enode_arena, parent);
             if congruent == parent {
                 self.node_mut(parent).generation = parent_generation;
-                self.node_mut(r2).add_parent(parent);
+                self.enode_arena.add_parent(r2, parent);
                 continue;
             }
             self.node_mut(parent).cg = congruent;
@@ -1077,7 +1081,7 @@ impl Context {
         self.node_mut(r2).next = saved_next;
         self.erased_generations.clear();
         for index in r2_num_parents..self.node(r2).parents.len() {
-            let parent = self.node(r2).parents[index];
+            let parent = self.node(r2).parents[index].node;
             if self.node(parent).is_cgc_enabled() {
                 if !self.node(parent).is_eq() {
                     self.erased_generations
@@ -1096,7 +1100,7 @@ impl Context {
         }
         self.node_mut(r2).parents.truncate(r2_num_parents);
         for index in 0..self.node(r1).parents.len() {
-            let parent = self.node(r1).parents[index];
+            let parent = self.node(r1).parents[index].node;
             if !self.node(parent).is_cgc_enabled() {
                 continue;
             }

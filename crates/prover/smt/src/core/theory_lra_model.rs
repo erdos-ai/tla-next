@@ -282,7 +282,7 @@ impl Context {
             return true;
         }
         for parent in &self.node(root).parents {
-            let family = self.m.get_family(self.node(*parent).owner);
+            let family = self.m.get_family(self.node(parent.node).owner);
             if family != FAMILY_ARITH && family != FAMILY_BASIC {
                 return true;
             }
@@ -307,7 +307,7 @@ impl Context {
         self.node(root)
             .parents
             .iter()
-            .any(|parent| self.lra_is_underspecified(self.node(*parent).owner))
+            .any(|parent| self.lra_is_underspecified(self.node(parent.node).owner))
     }
 
     fn lra_is_underspecified(&self, expr: Expr) -> bool {
