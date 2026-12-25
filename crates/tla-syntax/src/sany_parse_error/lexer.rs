@@ -2,12 +2,14 @@
 //! `src/sany/lexer.ts` emulates it: the tokens it produces, their kinds in TLAplusParserConstants
 //! order, and their positions. It reads the source a UTF-16 code unit at a time, as Java does.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
 use std::sync::OnceLock;
+
+use crate::hash::FastMap;
 
 pub struct Token {
     pub kind: usize,
-    pub image: String,
+    pub image: Cow<'static, str>,
     pub begin_line: i64,
     pub begin_column: i64,
     pub next: Option<usize>,
@@ -196,12 +198,18 @@ const KINDS_TAIL: &[&str] = &[
     "UnnumberedStepLexeme",
 ];
 
+struct Literal {
+    units: Vec<u16>,
+    image: String,
+    kind: usize,
+}
+
 struct Tables {
     names: Vec<&'static str>,
-    indexes: HashMap<&'static str, usize>,
-    literals: HashMap<Vec<u16>, usize>,
-    longest_literal: usize,
-    literal_prefixes: HashSet<Vec<u16>>,
+    indexes: FastMap<&'static str, usize>,
+    /// The literals that start with each ASCII code unit, and last those that start with another,
+    /// longest first.
+    literals: Vec<Vec<Literal>>,
 }
 
 /// The token kinds, in the order of TLAplusParserConstants, each with the literal images that
@@ -240,27 +248,24 @@ fn get_tables() -> &'static Tables {
         kinds.push(("op_119", vec!["\\X".to_owned()]));
         kinds.extend(KINDS_TAIL[1..].iter().map(|name| (*name, Vec::new())));
         let names: Vec<&'static str> = kinds.iter().map(|kind| kind.0).collect();
-        let mut indexes = HashMap::new();
+        let mut indexes = FastMap::default();
         for (kind, name) in names.iter().enumerate().rev() {
             indexes.insert(*name, kind);
         }
-        let mut literals = HashMap::new();
-        for (kind, (_, images)) in kinds.iter().enumerate() {
+        let mut literals: Vec<Vec<Literal>> = (0..129).map(|_| Vec::new()).collect();
+        for (kind, (_, images)) in kinds.into_iter().enumerate() {
             for image in images {
-                literals.insert(image.encode_utf16().collect::<Vec<u16>>(), kind);
+                let units: Vec<u16> = image.encode_utf16().collect();
+                literals[usize::from(units[0].min(128))].push(Literal { units, image, kind });
             }
         }
-        let longest_literal = literals.keys().map(Vec::len).max().unwrap_or(0);
-        let literal_prefixes = literals
-            .keys()
-            .flat_map(|image| (1..image.len()).map(|length| image[..length].to_vec()))
-            .collect();
+        for literals in &mut literals {
+            literals.sort_by_key(|literal| std::cmp::Reverse(literal.units.len()));
+        }
         Tables {
             names,
             indexes,
             literals,
-            longest_literal,
-            literal_prefixes,
         }
     })
 }
@@ -298,10 +303,15 @@ fn count_while(source: &[u16], offset: usize, test: impl Fn(&[u16], usize) -> bo
 }
 
 fn starts_with(source: &[u16], offset: usize, text: &str) -> bool {
-    let units: Vec<u16> = text.encode_utf16().collect();
+    debug_assert!(text.is_ascii());
     source
-        .get(offset..)
-        .is_some_and(|rest| rest.starts_with(&units))
+        .get(offset..offset + text.len())
+        .is_some_and(|units| {
+            units
+                .iter()
+                .zip(text.bytes())
+                .all(|(unit, byte)| *unit == u16::from(byte))
+        })
 }
 
 type Pattern = fn(&[u16], usize) -> usize;
@@ -636,8 +646,8 @@ fn slice_units(source: &[u16], start: usize, end: usize) -> &[u16] {
 /// SimpleCharStream.UpdateLineColumn: the line and column of each code unit, with tabs stopping
 /// at multiples of 8.
 fn get_positions(source: &str) -> (Vec<i64>, Vec<i64>) {
-    let mut lines = Vec::new();
-    let mut columns = Vec::new();
+    let mut lines = Vec::with_capacity(source.len());
+    let mut columns = Vec::with_capacity(source.len());
     let (mut line, mut column, mut is_after_cr, mut is_after_lf) = (1i64, 0i64, false, false);
     for character in source.chars() {
         for _ in 0..crate::utf16::width(character) {
@@ -742,9 +752,14 @@ impl Lexer {
     }
 
     fn create_token(&self, kind: usize, start: usize, length: usize) -> Token {
+        let units = slice_units(&self.source, start, start + length);
+        self.create_token_of(kind, start, Cow::Owned(crate::utf16::from_units(units)))
+    }
+
+    fn create_token_of(&self, kind: usize, start: usize, image: Cow<'static, str>) -> Token {
         Token {
             kind,
-            image: crate::utf16::from_units(slice_units(&self.source, start, start + length)),
+            image,
             begin_line: self.lines.get(start).copied().unwrap_or(0),
             begin_column: self.columns.get(start).copied().unwrap_or(0),
             next: None,
@@ -754,10 +769,10 @@ impl Lexer {
     /// JavaCC places the end of the file at the file's last character.
     fn get_end_of_file(&self) -> Token {
         match self.source.len().checked_sub(1) {
-            Some(last) => self.create_token(get_kind("EOF"), last, 0),
+            Some(last) => self.create_token(kind!("EOF"), last, 0),
             None => Token {
-                kind: get_kind("EOF"),
-                image: String::new(),
+                kind: kind!("EOF"),
+                image: Cow::Borrowed(""),
                 begin_line: 0,
                 begin_column: 0,
                 next: None,
@@ -852,43 +867,38 @@ impl Lexer {
         self.get_end_of_file()
     }
 
-    fn match_spec_token(&self, offset: usize) -> (usize, usize) {
-        let tables = get_tables();
+    /// The kind and length of the token at offset, and its image where it is a literal.
+    fn match_spec_token(&self, offset: usize) -> (usize, usize, Option<&'static str>) {
         let source = &self.source;
-        let literal_length = (1..=tables.longest_literal).rev().find(|length| {
-            tables
-                .literals
-                .contains_key(slice_units(source, offset, offset + length))
-        });
-        let pattern = match_patterns(&self.patterns[2], source, offset);
-        let Some(literal_length) = literal_length else {
-            return pattern;
-        };
-        let literal = (
-            tables.literals[slice_units(source, offset, offset + literal_length)],
-            literal_length,
-        );
-        if literal.1 > pattern.1 || (literal.1 == pattern.1 && literal.0 < pattern.0) {
-            literal
-        } else {
-            pattern
+        let (kind, length) = match_patterns(&self.patterns[2], source, offset);
+        let literals = &get_tables().literals[usize::from(source[offset].min(128))];
+        let literal = literals
+            .iter()
+            .find(|literal| source[offset..].starts_with(&literal.units));
+        match literal {
+            Some(literal)
+                if literal.units.len() > length
+                    || (literal.units.len() == length && literal.kind < kind) =>
+            {
+                (literal.kind, literal.units.len(), Some(&literal.image))
+            }
+            _ => (kind, length, None),
         }
     }
 
     /// The characters JavaCC's token manager reads at offset while some token could still
     /// continue.
     fn get_token_prefix(&self, offset: usize) -> usize {
-        let tables = get_tables();
-        let mut length = 0;
-        while offset + length < self.source.len()
-            && tables.literal_prefixes.contains(slice_units(
-                &self.source,
-                offset,
-                offset + length + 1,
-            ))
-        {
-            length += 1;
-        }
+        let rest = &self.source[offset..];
+        let length = get_tables().literals[usize::from(rest[0].min(128))]
+            .iter()
+            .map(|literal| {
+                let read = literal.units.iter().zip(rest);
+                let common = read.take_while(|(literal, unit)| literal == unit).count();
+                common.min(literal.units.len() - 1)
+            })
+            .max()
+            .unwrap_or(0);
         length.max(string_prefix(&self.source, offset))
     }
 
@@ -910,7 +920,7 @@ impl Lexer {
                     return Err(error);
                 }
             } else {
-                let (kind, length) = self.match_spec_token(offset);
+                let (kind, length, image) = self.match_spec_token(offset);
                 if length == 0 {
                     // JavaCC reads on while a token could continue, and one more character.
                     let prefix_length = self.get_token_prefix(offset);
@@ -926,7 +936,10 @@ impl Lexer {
                     };
                     return Err(self.get_lexical_error(offset, end, after));
                 }
-                let token = self.create_token(kind, offset, length);
+                let token = match image {
+                    Some(image) => self.create_token_of(kind, offset, Cow::Borrowed(image)),
+                    None => self.create_token(kind, offset, length),
+                };
                 self.offset += length;
                 return Ok(token);
             }
@@ -940,7 +953,7 @@ impl Lexer {
 pub fn get_sany_174_lexical_error(source: &str) -> Option<String> {
     let mut lexer = Lexer::new(source);
     while let Ok(token) = lexer.next_token() {
-        if token.kind == get_kind("EOF") {
+        if token.kind == kind!("EOF") {
             return None;
         }
         let units = crate::utf16::to_units(&token.image);

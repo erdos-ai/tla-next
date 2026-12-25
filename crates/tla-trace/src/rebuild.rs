@@ -657,7 +657,7 @@ impl<'ir> Rebuilder<'ir> {
             (ir.model.init, &context, true),
             is_printing,
             store,
-            first,
+            &mut Target::new(first),
             (states.len() == 1).then_some(&mut initial_count),
         )?;
         if is_initial_held {
@@ -728,6 +728,7 @@ impl<'ir> Rebuilder<'ir> {
             };
             let mut found = None;
             let mut step = None;
+            let mut target = Target::new(pair[1]);
             for (expression, scope, index) in candidates {
                 let context = run(evaluator.scope_context(scope))?;
                 evaluator.next = vec![None; width];
@@ -737,7 +738,7 @@ impl<'ir> Rebuilder<'ir> {
                     (expression, &context, false),
                     is_printing,
                     store,
-                    pair[1],
+                    &mut target,
                     None,
                 )?;
                 if found.is_some() {
@@ -997,6 +998,36 @@ pub(crate) fn run<T>(evaluated: Evaluated<T>) -> Result<T, Unsupported> {
     evaluated.map_err(|error| Unsupported(format!("rebuilding a trace: {}", error.reason)))
 }
 
+// A state of the search's that walks look for, one action after another.
+struct Target<'s> {
+    state: &'s [Id],
+    // The state whose view the walks compare, which finding costs a permutation of the state for
+    // each in the symmetry group.
+    keyed: Option<Vec<Value>>,
+}
+
+impl<'s> Target<'s> {
+    fn new(state: &'s [Id]) -> Target<'s> {
+        Target { state, keyed: None }
+    }
+
+    fn keyed(
+        &mut self,
+        store: &Store,
+        reduce: impl FnOnce(Vec<Value>) -> Result<Vec<Value>, Unsupported>,
+    ) -> Result<&[Value], Unsupported> {
+        if self.keyed.is_none() {
+            let state = self
+                .state
+                .iter()
+                .map(|&id| from_store(store, id))
+                .collect::<Result<_, _>>()?;
+            self.keyed = Some(reduce(state)?);
+        }
+        Ok(self.keyed.as_deref().expect("the state the walks compare"))
+    }
+}
+
 // The first state the walk of an action completes that TLC takes for the search's state.
 // With `is_exhaustive`, the walk runs to its end, for what it prints.
 fn find(
@@ -1005,27 +1036,19 @@ fn find(
     (expression, context, is_init): (NodeId, &Context, bool),
     is_exhaustive: bool,
     store: &Store,
-    target: &[Id],
+    target: &mut Target<'_>,
     mut initial_count: Option<&mut Option<u64>>,
 ) -> Result<Option<Vec<Value>>, Unsupported> {
     let target_view = match key {
-        Key::View(view) => {
-            let state: Vec<Value> = target
-                .iter()
-                .map(|&id| from_store(store, id))
-                .collect::<Result<_, _>>()?;
-            Some(run(view_of(evaluator, *view, &state))?)
-        }
+        Key::View(view) => Some(run(view_of(evaluator, *view, target.keyed(store, Ok)?))?),
         Key::ViewOfSymmetry(view, group) => {
-            let state: Vec<Value> = target
-                .iter()
-                .map(|&id| from_store(store, id))
-                .collect::<Result<_, _>>()?;
-            let least = run(least_in_orbit(evaluator.ir, group, &state))?;
-            Some(run(view_of(evaluator, *view, &least))?)
+            let ir = evaluator.ir;
+            let least = target.keyed(store, |state| run(least_in_orbit(ir, group, &state)))?;
+            Some(run(view_of(evaluator, *view, least))?)
         }
         _ => None,
     };
+    let target = target.state;
     let is_reducing = !matches!(key, Key::State);
     let mut found = None;
     let mut is_ambiguous = false;
