@@ -852,10 +852,12 @@ impl<'p> Machine<'p> {
         }
     }
 
-    pub(crate) fn fork(&self, store: Store) -> Option<Machine<'p>> {
-        if !self.lazy_functions.is_empty() {
-            return None;
-        }
+    pub(crate) fn keeps_lazy_functions(&self) -> bool {
+        !self.lazy_functions.is_empty()
+    }
+
+    /// A machine that starts where this one, which keeps no lazy functions, is.
+    pub(crate) fn fork(&self, store: Store) -> Machine<'p> {
         let mut fork = Machine::new(self.program, store);
         fork.locals.clone_from(&self.locals);
         fork.onces.clone_from(&self.onces);
@@ -869,7 +871,7 @@ impl<'p> Machine<'p> {
         fork.tlc_caches.clone_from(&self.tlc_caches);
         fork.trace_epoch = self.trace_epoch;
         fork.trace_tuple = self.trace_tuple;
-        Some(fork)
+        fork
     }
 
     pub(crate) fn adopt_onces(&mut self, onces: &[Id], deep_onces: &[(Id, u32)]) {
