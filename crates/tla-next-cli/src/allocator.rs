@@ -1,9 +1,11 @@
 // The binary's allocator. Spec trees, exact values and proofs are millions of small blocks that
 // live and die on one thread, which a general malloc serves slowly. Each thread keeps free lists
-// by size class here and takes no lock to use them. Blocks freed on another thread than their own,
-// and the lists of a thread that ends, go to pools that every thread draws on. Blocks over 1 KB,
-// the search's tables among them, go to the system allocator as before: they are few, and at the
-// even distances of a size class they would compete for the same cache lines.
+// by size class here and takes no lock to use them. Lists that grow long go to pools that every
+// thread draws on, but not before it has used up a first chunk: threads that write to small blocks
+// side by side slow each other down, and the buffers a thread writes most are its first. A thread
+// that ends leaves all it has to one that starts. Blocks over 1 KB, the search's tables among
+// them, go to the system allocator as before: they are few, and at the even distances of a size
+// class they would compete for the same cache lines.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -37,7 +39,16 @@ struct Cache {
     classes: [Class; CLASSES],
     chunk: Cell<*mut u8>,
     left: Cell<usize>,
-    returns_on_exit: Cell<bool>,
+    is_started: Cell<bool>,
+    /// Whether the thread still uses its first chunk, and so stays off the pools.
+    is_new: Cell<bool>,
+}
+
+/// What a thread that ended had. A pool links it by its first field.
+#[repr(C)]
+struct Estate {
+    link: Block,
+    cache: Cache,
 }
 
 struct Pool {
@@ -45,7 +56,7 @@ struct Pool {
     batches: AtomicPtr<Block>,
 }
 
-/// Gives a thread's lists back when it ends.
+/// Leaves what a thread has to others when it ends.
 struct Exit;
 
 thread_local! {
@@ -54,8 +65,7 @@ thread_local! {
 }
 
 static POOLS: [Pool; CLASSES] = [const { Pool::new() }; CLASSES];
-/// Chunks that threads left unfinished.
-static RESTS: Pool = Pool::new();
+static ESTATES: Pool = Pool::new();
 
 const fn is_small(layout: Layout) -> bool {
     layout.size() <= LARGEST && layout.align() <= ALIGNMENT
@@ -96,7 +106,8 @@ impl Cache {
             classes,
             chunk: Cell::new(ptr::null_mut()),
             left: Cell::new(0),
-            returns_on_exit: Cell::new(false),
+            is_started: Cell::new(false),
+            is_new: Cell::new(true),
         }
     }
 
@@ -116,9 +127,8 @@ impl Cache {
     #[inline]
     fn take_new(&self, index: usize) -> *mut u8 {
         let size = size_of_class(index);
-        // Freed blocks come before new memory, or a run of short threads would never use them.
         if self.classes[index].spare.get().is_null()
-            && POOLS[index].is_empty()
+            && (self.is_new.get() || POOLS[index].is_empty())
             && self.left.get() >= size
         {
             return self.carve(size);
@@ -138,33 +148,38 @@ impl Cache {
 
     #[cold]
     fn refill(&self, index: usize) -> *mut u8 {
-        self.return_on_exit();
+        self.start();
         let class = &self.classes[index];
-        if !class.free.get().is_null() {
-            return self.take(index);
-        }
-        let mut batch = class.spare.replace(ptr::null_mut());
-        if batch.is_null() {
-            batch = POOLS[index].take();
-        }
-        if !batch.is_null() {
-            // A batch of a thread that ended can be short: `room` then counts too little, and the
-            // list is handed on early.
-            class.free.set(batch);
-            class.room.set(0);
-            return self.take(index);
-        }
-        if self.left.get() >= size_of_class(index) {
-            // Another thread took the pool's last batch.
-            return self.carve(size_of_class(index));
-        }
-        // What the old chunk has left is less than one block of this class, and is lost.
-        let rest = RESTS.take();
-        if !rest.is_null() {
-            // SAFETY: the pool holds only what `return_all` put there.
-            self.left.set(unsafe { (*rest).next }.addr());
-            self.chunk.set(rest.cast());
-            return self.carve(size_of_class(index));
+        let size = size_of_class(index);
+        loop {
+            if !class.free.get().is_null() {
+                return self.take(index);
+            }
+            let mut batch = class.spare.replace(ptr::null_mut());
+            if batch.is_null() && !self.is_new.get() {
+                batch = POOLS[index].take();
+            }
+            if !batch.is_null() {
+                // A batch of a thread that ended can be short: `room` then counts too little, and
+                // the list is handed on early.
+                class.free.set(batch);
+                class.room.set(0);
+                return self.take(index);
+            }
+            if self.left.get() >= size {
+                return self.carve(size);
+            }
+            if self.is_new.get() && !self.chunk.get().is_null() {
+                self.is_new.set(false);
+                continue;
+            }
+            // What the chunk has left is less than one block of this class, and is lost.
+            let Some(estate) = Self::take_estate() else {
+                break;
+            };
+            self.chunk.swap(&estate.chunk);
+            self.left.swap(&estate.left);
+            estate.share();
         }
         // SAFETY: the size is not zero and the alignment is a power of two.
         let chunk =
@@ -174,7 +189,7 @@ impl Cache {
         }
         self.chunk.set(chunk);
         self.left.set(CHUNK_BYTES);
-        self.carve(size_of_class(index))
+        self.carve(size)
     }
 
     /// # Safety
@@ -183,12 +198,14 @@ impl Cache {
     unsafe fn give(&self, index: usize, block: *mut u8) {
         let class = &self.classes[index];
         let block = block.cast::<Block>();
-        let next = class.free.get();
+        if class.free.get().is_null() && !self.is_started.get() {
+            self.start();
+        }
         // SAFETY: the block is the caller's, and every class holds a `Block` at its alignment.
-        unsafe { (*block).next = next };
+        unsafe { (*block).next = class.free.get() };
         class.free.set(block);
         let room = class.room.get();
-        if room <= 1 || (next.is_null() && !self.returns_on_exit.get()) {
+        if room <= 1 {
             self.settle(index);
         } else {
             class.room.set(room - 1);
@@ -197,12 +214,7 @@ impl Cache {
 
     #[cold]
     fn settle(&self, index: usize) {
-        self.return_on_exit();
         let class = &self.classes[index];
-        if class.room.get() > 1 {
-            class.room.set(class.room.get() - 1);
-            return;
-        }
         let full = class.spare.replace(class.free.replace(ptr::null_mut()));
         class.room.set(batch_of_class(index));
         if !full.is_null() {
@@ -210,16 +222,62 @@ impl Cache {
         }
     }
 
-    /// Registering a thread's exit can allocate, so callers do it before they read a list.
-    fn return_on_exit(&self) {
-        if !self.returns_on_exit.replace(true) {
+    /// Takes over what a thread that ended left. Registering this thread's own end can allocate, so
+    /// callers do it before they read a list.
+    #[cold]
+    fn start(&self) {
+        if !self.is_started.replace(true) {
+            if let Some(estate) = Self::take_estate() {
+                self.swap(&estate);
+            }
             // While the thread ends there is nothing left to register, and what it still frees
             // stays on its lists.
             let _ = EXIT.try_with(|_| ());
         }
     }
 
-    fn return_all(&self) {
+    fn swap(&self, other: &Self) {
+        for (class, others) in self.classes.iter().zip(&other.classes) {
+            class.free.swap(&others.free);
+            class.room.swap(&others.room);
+            class.spare.swap(&others.spare);
+        }
+        self.chunk.swap(&other.chunk);
+        self.left.swap(&other.left);
+    }
+
+    fn take_estate() -> Option<Self> {
+        let estate = ESTATES.take().cast::<Estate>();
+        if estate.is_null() {
+            return None;
+        }
+        // SAFETY: the pool holds only what `leave` put there, which is the caller's now.
+        unsafe {
+            let cache = ptr::read(&raw const (*estate).cache);
+            System.dealloc(estate.cast(), Layout::new::<Estate>());
+            Some(cache)
+        }
+    }
+
+    fn leave(&self) {
+        // SAFETY: the size is not zero.
+        let estate = unsafe { System.alloc(Layout::new::<Estate>()) }.cast::<Estate>();
+        if estate.is_null() {
+            return self.share();
+        }
+        let cache = Self::new();
+        self.swap(&cache);
+        let link = Block {
+            next: ptr::null_mut(),
+            batch: ptr::null_mut(),
+        };
+        // SAFETY: the allocation above is an `Estate`'s, and nothing else knows it yet.
+        unsafe { estate.write(Estate { link, cache }) };
+        ESTATES.give(estate.cast());
+    }
+
+    /// Gives every list to the pools.
+    fn share(&self) {
         for (class, pool) in self.classes.iter().zip(&POOLS) {
             for list in [&class.free, &class.spare] {
                 let batch = list.replace(ptr::null_mut());
@@ -228,20 +286,12 @@ impl Cache {
                 }
             }
         }
-        if self.left.get() >= LARGEST {
-            let rest = self.chunk.get().cast::<Block>();
-            // SAFETY: the chunk is this thread's and has room for a block, whose `next` holds how
-            // much of the chunk is left.
-            unsafe { (*rest).next = ptr::without_provenance_mut(self.left.get()) };
-            RESTS.give(rest);
-        }
-        self.left.set(0);
     }
 }
 
 impl Drop for Exit {
     fn drop(&mut self) {
-        CACHE.with(Cache::return_all);
+        CACHE.with(Cache::leave);
     }
 }
 
@@ -357,7 +407,10 @@ unsafe impl GlobalAlloc for Allocator {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
+
+    /// Tests share the pools, so those that look at which blocks they get take turns.
+    static TURN: Mutex<()> = Mutex::new(());
 
     #[test]
     fn every_size_has_the_smallest_class_that_holds_it() {
@@ -422,6 +475,7 @@ mod tests {
 
     #[test]
     fn blocks_never_overlap_when_threads_free_each_others() {
+        let _turn = TURN.lock();
         let (senders, receivers): (Vec<_>, Vec<_>) = (0..4).map(|_| mpsc::channel()).unzip();
         std::thread::scope(|scope| {
             for (thread, receiver) in receivers.into_iter().enumerate() {
@@ -460,7 +514,25 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_starts_with_memory_no_other_uses() {
+        let _turn = TURN.lock();
+        let count = 4 * batch_of_class(class_of(48));
+        let blocks: Vec<Held> = (0..count).map(|_| Held::new(48, 0, false)).collect();
+        let freed: HashSet<usize> = blocks.iter().map(|held| held.block.addr()).collect();
+        blocks.into_iter().for_each(Held::free);
+        assert!(!POOLS[class_of(48)].is_empty());
+        let first = std::thread::spawn(|| {
+            let held = Held::new(48, 0, false);
+            let address = held.block.addr();
+            held.free();
+            address
+        });
+        assert!(!freed.contains(&first.join().unwrap()));
+    }
+
+    #[test]
     fn threads_reuse_what_earlier_threads_freed() {
+        let _turn = TURN.lock();
         let mut seen: HashSet<usize> = HashSet::new();
         for _ in 0..100 {
             let used = std::thread::spawn(|| {
@@ -473,7 +545,6 @@ mod tests {
             });
             seen.extend(used.join().unwrap());
         }
-        // The other tests hold some of these blocks meanwhile.
         assert!(
             seen.len() < 1_000,
             "{} blocks for 100 at a time",
