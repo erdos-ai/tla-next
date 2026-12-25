@@ -5,7 +5,6 @@ import { join } from "node:path";
 import type { ModelOutcome } from "./check-model";
 import { compareOutcome } from "./compare-outcome";
 import { CONFORMANCE_DIRECTORY, type CorpusModel, EXPECTED_PATH, findModels } from "./corpora";
-import { getEngineEnvironment } from "./engine-runs";
 import type { ExpectedResult } from "./record-tlc";
 
 type Verdict = "match" | "mismatch" | "unsupported" | "crash";
@@ -44,7 +43,7 @@ const runModel = (specPath: string, configPath: string) =>
         specPath,
         configPath,
       ],
-      { stdio: ["ignore", "pipe", "ignore"], env: getEngineEnvironment() },
+      { stdio: ["ignore", "pipe", "ignore"] },
     );
     const stdout: Buffer[] = [];
     child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));

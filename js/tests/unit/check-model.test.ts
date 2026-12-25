@@ -6,7 +6,7 @@ const SCRIPTS = join(import.meta.dirname, "../../scripts");
 
 const FIXTURE = join(import.meta.dirname, "../../../tests/fixtures/cli-output");
 
-describe("the engine in the conformance scripts", () => {
+describe("the conformance scripts", () => {
   it("checks a model with the engine", () => {
     const result = spawnSync(
       "bun",

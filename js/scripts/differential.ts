@@ -12,7 +12,6 @@ import {
   linkLibraryModules,
   writeResults,
 } from "./corpora";
-import { ENGINE_LABEL, getEngineEnvironment } from "./engine-runs";
 import { getLineDiff } from "./line-diff";
 import { getTranscript } from "./normalize-output";
 import type { ExpectedResult } from "./record-tlc";
@@ -317,6 +316,8 @@ const absent = expectedResults
   .filter((expected) => isSelected(expected) && !foundIds.has(expected.id))
   .map((expected) => expected.id);
 
+const ENGINE_LABEL = "rust";
+
 const comparisons: Comparison[] = [];
 const nativeSummary: { text?: string } = {};
 const nativeComparisons: (Comparison & { reason: string | undefined; isAborted: boolean })[] = [];
@@ -384,7 +385,7 @@ const work = async (queue: { model: CorpusModel; mode: OutputMode }[], total: nu
       continue;
     }
     const modelComparisons: Comparison[] = [];
-    const engine = await runCli(model, mode, getEngineEnvironment());
+    const engine = await runCli(model, mode, process.env);
     const outputs: Record<string, Output> = { [ENGINE_LABEL]: engine };
     if (tlc) {
       modelComparisons.push(compare(model.id, mode, `tlc/${ENGINE_LABEL}`, tlc, engine.transcript));
