@@ -322,8 +322,13 @@ impl Default for Store {
 impl Store {
     /// A store reset with no strings ranked.
     pub fn new() -> Store {
+        Store::ranked(std::iter::empty())
+    }
+
+    /// A store reset with the given texts ranked, in order.
+    pub fn ranked<'a>(order: impl IntoIterator<Item = &'a [u16]>) -> Store {
         let mut store = Store::empty();
-        store.reset(std::iter::empty::<&[u16]>());
+        store.reset(order);
         store
     }
 
@@ -3706,6 +3711,27 @@ mod tests {
         let mut hint = 0;
         assert!(overlay.apply_field(r_d, c, &mut hint).is_err());
         assert_eq!(overlay.apply_field(r_d, d, &mut hint), Ok(one));
+    }
+
+    #[test]
+    fn a_store_made_with_texts_ranked_holds_what_a_reset_one_does() {
+        let texts: Vec<Vec<u16>> = ["b", "a", "b", "c"]
+            .iter()
+            .map(|text| text.encode_utf16().collect())
+            .collect();
+        let order = || texts.iter().map(Vec::as_slice);
+        let mut reset = Store::new();
+        reset.reset(order());
+        let mut ranked = Store::ranked(order());
+        assert_eq!(ranked.meta.len(), reset.meta.len());
+        assert_eq!(ranked.small_ints, reset.small_ints);
+        for text in ["a", "b", "c", "d"] {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            assert_eq!(
+                ranked.get_string_rank(&units),
+                reset.get_string_rank(&units)
+            );
+        }
     }
 
     #[test]

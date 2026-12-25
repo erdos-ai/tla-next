@@ -6369,8 +6369,7 @@ fn ranked_store(ir: &Ir) -> Store {
     let ranked: Vec<Vec<u16>> = (0..ir.ranked_count)
         .map(|text| ir.get_text_units(text))
         .collect();
-    let mut store = Store::new();
-    store.reset(ranked.iter().map(Vec::as_slice));
+    let mut store = Store::ranked(ranked.iter().map(Vec::as_slice));
     store.freeze_string_order();
     store
 }
