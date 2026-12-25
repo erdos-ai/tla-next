@@ -3004,6 +3004,24 @@ impl Store {
         is_of_kind.then_some(false)
     }
 
+    /// Whether a key is in a function's domain, as [`Self::find_in_domain`] or, where no
+    /// comparison of the key with the function's own can fail, by a search of them, which is the
+    /// one [`Self::is_member`] makes of [`Self::domain_of`]. Elsewhere, `None`.
+    pub fn search_domain(&mut self, function: Id, key: Id) -> Option<bool> {
+        if let Some(found) = self.find_in_domain(function, key) {
+            return Some(found);
+        }
+        if self.kind_of(function) != KIND_FUNCTION
+            || self.size_of(function) == 0
+            || !self.is_key_comparable(function, key)
+        {
+            return None;
+        }
+        self.find_in_block(function, key)
+            .ok()
+            .map(|position| position != -1)
+    }
+
     pub fn domain_of(&mut self, function: Id) -> Id {
         let size = self.size_of(function);
         let mut keys = self.take_scratch(size as usize);
