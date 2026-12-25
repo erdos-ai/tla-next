@@ -14,6 +14,4 @@ tla-next-check = { path = "../tla-next-check" }
 tla-dap = { path = "../tla-dap" }
 tla-engine = { path = "../tla-engine" }
 tla-front = { path = "../tla-front" }
-tla-ir = { path = "../tla-ir" }
-tla-live = { path = "../tla-live" }
 tla-values = { path = "../tla-values" }

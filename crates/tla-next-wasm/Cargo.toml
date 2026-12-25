@@ -12,4 +12,3 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 tla-next-host = { path = "../tla-next-host" }
-tla-values = { path = "../tla-values" }

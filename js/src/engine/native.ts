@@ -248,7 +248,7 @@ export interface NativeAddon extends NativeStoreHooks {
   ) => NativeCheckSources;
 }
 
-const ABI_VERSION = 28;
+const ABI_VERSION = 29;
 
 export const ADDON_FILE = "tla-next-engine.node";
 export const WASM_FILE = "tla-next-engine.wasm";

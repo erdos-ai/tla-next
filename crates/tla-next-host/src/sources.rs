@@ -8,13 +8,10 @@
 //! - `stat:<path>`, `"file"` or `"directory"` where the system finds something at the path,
 //!   `bytes:<path>`, the bytes of a file there, as a Uint8Array, `realpath:<path>`, the path with
 //!   its links followed, `cwd`, the working directory, and `tmpdir`, the system's temporary
-//!   directory: the CLI's files, which the binary's resolver finds (`checkSources`,
-//!   `resolveFiles`);
+//!   directory: the CLI's files, which the binary's resolver finds (`checkSources`);
 //! - `text:<path>`, the text of the library's spec or configuration, `module:<name>`, a module's
 //!   text, and `class:<name>`, the Java override for a module as a Uint8Array: the library's
-//!   (`checkSources`); and `module:<name>` and `file:<origin>:<name>`, the file TLC prints that it
-//!   parses a module from, for the origins `file`, `root file` and `standard`, which the CLI's
-//!   TypeScript check answers through `resolveFiles` (`sanyText`);
+//!   (`checkSources`);
 //! - `decide:<key>`, a backend's answer to a decision `prove` asks for, with its text, by the key it
 //!   gives it (`prove`);
 //! - `path:<name>#<n>`, the file the module `prove` reads as `module:<name>#<n>` came from, which

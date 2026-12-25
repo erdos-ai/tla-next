@@ -24,9 +24,7 @@
 //! spec and its configuration, `module:<name>`, `class:<name>`, and `read:<path>` for a file the
 //! spec reads, as the Json module's operators do, through `readFile`.
 //!
-//! `resolveFiles(args, given, request, known)` answers, through the same keys, what the CLI's
-//! TypeScript check asks of where TLC finds the files of the spec `given` on the command line
-//! `args` (`resolve_files`). `machine` gives what TLC's banner and dates describe, and what the
+//! `machine` gives what TLC's banner and dates describe, and what the
 //! check may use of it:
 //! `[system, release, arch, cores, memoryMegabytes, pid, now, zone, variables, isLibrary]`, with
 //! `now` in milliseconds since the epoch, `zone` a POSIX TZ rule, `variables` the environment's
@@ -45,7 +43,7 @@ use tla_engine::clock::Instant;
 use tla_front::errors::SanyError;
 use tla_front::standard_builtins::REPLACEABLE_TLC_MODULES;
 use tla_next_check::host_path::Platform;
-use tla_next_check::resolve::{self, Config, Resolved};
+use tla_next_check::resolve;
 use tla_next_check::zone::{Zone, parse_rule};
 use tla_next_check::{
     Entry, FileDescriber, FileDescription, FileKind, FileOperation, Files, Host, Machine, Outcome,
@@ -578,123 +576,6 @@ fn get_outcome(outcome: Outcome) -> HostValue {
         ("violations", HostValue::Array(violations.collect())),
         ("progress", progress),
     ])
-}
-
-/// `resolveFiles(args, given, request, known)`: one of `{ kind: "needed", keys }`,
-/// `{ kind: "declined", reason }`, or for the request (`resolve_files`):
-///
-/// - `spec`: `{ kind: "spec", path, name, directories, config, missingConfig, unreadable, missing }`,
-///   with the configuration's path or the name TLC says it doesn't find, a file TLC finds but can't
-///   read, and what TLC prints where it doesn't find the spec;
-/// - `module:<name>`: `{ kind: "module", text }`, or `{ kind: "unreadable", path }`;
-/// - `class:<name>`: `{ kind: "class", path, bytes }`;
-/// - `file:<origin>:<name>` and `missing:<file name>`: `{ kind: "text", text }`.
-pub fn resolve_files(arguments: &[HostValue]) -> HookResult {
-    let [args, given, request, known] = arguments else {
-        return Err(
-            "resolveFiles takes the arguments, the spec, the request and what is known".into(),
-        );
-    };
-    let args = get_strings(args, "the arguments")?;
-    let host = SourcesHost {
-        sources: Sources::new(known)?,
-        machine: Machine {
-            system: String::new(),
-            release: String::new(),
-            arch: String::new(),
-            cores: 1,
-            memory_megabytes: 0,
-            pid: 0,
-        },
-        now: UNIX_EPOCH,
-        started: Instant::now(),
-        zone: Zone::UTC,
-        variables: Vec::new(),
-        is_library: false,
-        writes: RefCell::default(),
-        files: RefCell::default(),
-    };
-    let resolved = resolve::resolve_files(
-        &args,
-        &get_text(given, "the spec")?,
-        &get_text(request, "the request")?,
-        &host,
-    );
-    if let Some(needed) = host.sources.get_needed() {
-        return Ok(needed);
-    }
-    let path = |path: &Path| HostValue::text(&path.to_string_lossy());
-    let optional =
-        |text: Option<String>| text.map_or(HostValue::Undefined, |text| HostValue::text(&text));
-    Ok(HostValue::Object(match resolved {
-        Resolved::Spec {
-            path: spec,
-            name,
-            directories,
-            config,
-            unreadable,
-            missing,
-        } => {
-            let (config, missing_config) = match config {
-                Config::Found(found) => (path(&found), HostValue::Undefined),
-                Config::Missing(name) => (HostValue::Undefined, HostValue::text(&name)),
-                Config::NotNative(reason) => {
-                    return Ok(HostValue::Object(vec![
-                        ("kind", HostValue::text("declined")),
-                        ("reason", HostValue::text(reason)),
-                    ]));
-                }
-            };
-            vec![
-                ("kind", HostValue::text("spec")),
-                ("path", HostValue::text(&spec)),
-                ("name", HostValue::text(&name)),
-                (
-                    "directories",
-                    HostValue::Array(
-                        directories
-                            .iter()
-                            .map(|directory| HostValue::text(directory))
-                            .collect(),
-                    ),
-                ),
-                ("config", config),
-                ("missingConfig", missing_config),
-                (
-                    "unreadable",
-                    unreadable.map_or(HostValue::Undefined, |found| path(&found)),
-                ),
-                ("missing", optional(missing)),
-            ]
-        }
-        Resolved::Module(Ok(text)) => vec![
-            ("kind", HostValue::text("module")),
-            ("text", optional(text)),
-        ],
-        Resolved::Module(Err(found)) => vec![
-            ("kind", HostValue::text("unreadable")),
-            ("path", path(&found)),
-        ],
-        Resolved::Class(class) => {
-            let (found, bytes) = class.map_or(
-                (HostValue::Undefined, HostValue::Undefined),
-                |(found, bytes)| (path(&found), HostValue::Uint8s(bytes)),
-            );
-            vec![
-                ("kind", HostValue::text("class")),
-                ("path", found),
-                ("bytes", bytes),
-            ]
-        }
-        Resolved::Text(text) => vec![
-            ("kind", HostValue::text("text")),
-            ("text", HostValue::text(&text)),
-        ],
-        Resolved::NotNative(reason) => vec![
-            ("kind", HostValue::text("declined")),
-            ("reason", HostValue::text(&reason)),
-        ],
-    }))
 }
 
 #[cfg(test)]
