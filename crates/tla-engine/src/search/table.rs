@@ -510,8 +510,10 @@ impl FingerprintSet {
 
     // At least the bytes the table holds at any moment of a `fill` of this many fingerprints. A
     // shard made for its fingerprints has under 16/7 slots for each, and one made by a split
-    // twice that, while the shard it replaces is still there: one of the first kind, or one of
-    // those the table holds now, or a half of one, which is no larger.
+    // twice that, while the shard it replaces is still there: one of the first kind, one of those
+    // the table holds now, or a half of one, which may have up to twice its buckets. The factor
+    // counts a split shard and one of the first kind; what a larger half takes past that is covered
+    // only with the bytes the table holds now and the slack, so neither can be lowered alone.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn fill_bytes(&self, count: usize) -> usize {
         let width = size_of::<u64>() + if self.is_indexed { size_of::<u32>() } else { 0 };
