@@ -1,7 +1,8 @@
 //! Recursive definitions that read a TLC register, which TLC reads again at each call however
 //! often it was called with the same arguments: operators, with an EXCEPT and with as many
 //! parameters as a memo table keys, functions, functions of functions, mutual recursion, one an
-//! operator's argument reads it in, one a definition calls and one Next calls.
+//! operator's argument reads it in, one a definition calls and one Next calls; and functions TLC
+//! keeps once a use built them, in a LET and from its start on.
 //! Full outputs were recorded with TLC d8fb231 and JDK 21.0.13+9.
 
 use std::path::Path;
@@ -15,12 +16,17 @@ fn reads_a_register_again_at_each_call_of_a_recursion() {
     for case in [
         "definition",
         "function",
+        "function-kept-lazy-inside",
         "function-of-functions",
+        "kept-from-startup",
+        "kept-in-let",
         "mutual-operators",
         "next-state",
         "operator",
         "operator-argument",
         "operator-with-except",
+        "other-register",
+        "recursive-argument",
         "six-parameters",
     ] {
         let fixture = fixtures.join(case);
@@ -54,12 +60,11 @@ fn reads_a_register_again_at_each_call_of_a_recursion() {
     }
 }
 
-// As TLC ran them at d8fb231: it keeps a function a LET defines once a use of it as a value built
-// it, so f[1] is still 0 after the register is set, and evaluates one that is only applied again
-// at each application. The engine evaluates it again at each use, so it declines the first, but
-// where nothing in the LET writes a register.
+// As TLC ran them at d8fb231, which keeps a function once a use as a value built it. The engine
+// doesn't know which of these uses do, so it declines where the function it built then and the one
+// it would build now differ.
 #[test]
-fn declines_a_recursive_function_that_reads_a_register_kept_from_its_first_use() {
+fn declines_a_recursive_function_that_may_be_kept_from_before_a_register_changed() {
     let check = |others: &str, invariant: &str| {
         let spec = format!(
             "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0 /\\ TLCSet(1, 0)\nNext == x < 5 /\\ x' = x + 1 /\\ TLCSet(1, x + 1)\nInv == LET {others} f[i \\in 0..2] == IF i = 0 THEN TLCGet(1) ELSE f[i - 1] IN {invariant}\n====\n"
@@ -71,7 +76,28 @@ fn declines_a_recursive_function_that_reads_a_register_kept_from_its_first_use()
         )
     };
     for (others, invariant) in [
+        ("", "f \\in {f} /\\ TLCSet(1, 50) /\\ f[1] < 50"),
+        (
+            "",
+            "LET g(z) == f IN g(0) = g(1) /\\ TLCSet(1, 50) /\\ g(2)[1] < 50",
+        ),
+        (
+            "",
+            "LET h[i \\in 0..2] == TLCGet(1) IN LET RECURSIVE q(_) q(n) == IF n = 0 THEN IF h = h THEN h[1] ELSE 0 ELSE q(n - 1) IN q(1) < 40 /\\ TLCSet(1, 50) /\\ q(1) < 50",
+        ),
+    ] {
+        let (output, directory) = check(others, invariant);
+        assert_declined(
+            &output,
+            "the engine stopped: unsupported: a definition or an argument that reads a register, evaluated more than once",
+            &format!("{others} {invariant}"),
+        );
+        std::fs::remove_dir_all(directory).expect("removed");
+    }
+    for (others, invariant) in [
+        ("", "f[1] < 9 /\\ TLCSet(1, 50) /\\ f[1] = 50"),
         ("", "f = f /\\ TLCSet(1, 50) /\\ f[1] < 50"),
+        ("", "f \\in {f} /\\ TLCSet(2, 50) /\\ f[1] < 50"),
         (
             "",
             "f = f /\\ {a \\in {IF TLCSet(1, 50) THEN 0 ELSE 0} : TRUE} = {0} /\\ f[1] < 50",
@@ -84,21 +110,6 @@ fn declines_a_recursive_function_that_reads_a_register_kept_from_its_first_use()
             "RECURSIVE a(_), b(_) a(n) == IF n = 0 THEN b(n) ELSE a(n - 1) b(n) == IF n = 9 THEN a(n) ELSE TLCSet(1, 50)",
             "f = f /\\ a(1) /\\ f[1] < 50",
         ),
-        (
-            "",
-            "LET h[i \\in 0..2] == TLCGet(1) IN LET RECURSIVE q(_) q(n) == IF n = 0 THEN IF h = h THEN h[1] ELSE 0 ELSE q(n - 1) IN q(1) < 40 /\\ TLCSet(1, 50) /\\ q(1) < 50",
-        ),
-    ] {
-        let (output, directory) = check(others, invariant);
-        assert_declined(
-            &output,
-            "the engine declined: unsupported: a definition or an argument that reads a register, evaluated more than once",
-            &format!("{others} {invariant}"),
-        );
-        std::fs::remove_dir_all(directory).expect("removed");
-    }
-    for (others, invariant) in [
-        ("", "f[1] < 9 /\\ TLCSet(1, 50) /\\ f[1] = 50"),
         ("g(a) == a", "f = f /\\ g(TRUE)"),
         ("h[j \\in 0..1] == j", "f = f /\\ h[0] = 0"),
     ] {

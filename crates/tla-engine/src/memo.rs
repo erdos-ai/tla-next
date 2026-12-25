@@ -345,6 +345,20 @@ impl MemoTable {
         self.is_enabled && self.size < self.maximum
     }
 
+    /// Forgets every entry, and the room they took.
+    pub(crate) fn restart(&mut self) {
+        if self.size == 0 || !self.is_enabled {
+            return;
+        }
+        *self = MemoTable {
+            is_kept: self.is_kept,
+            maximum: self.maximum,
+            lookups: self.lookups,
+            hits: self.hits,
+            ..MemoTable::new(self.width)
+        };
+    }
+
     fn clear(&mut self) {
         self.direct.fill(EMPTY);
         self.direct_heights.clear();

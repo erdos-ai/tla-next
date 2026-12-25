@@ -5222,7 +5222,7 @@ impl Compiler<'_> {
                 }
                 // A recursive function's domain, which TLC reads without applying it.
                 if operand.slot.is_none()
-                    && let Some(recursive) =
+                    && let Some((recursive, _)) =
                         self.get_applied_recursive_function(operand.node, &operand.context)?
                 {
                     return Ok(Some(recursive.domain.clone()));

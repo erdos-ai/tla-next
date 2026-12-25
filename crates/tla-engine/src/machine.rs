@@ -196,12 +196,24 @@ impl Default for BoundValue {
 pub(crate) struct Recursive {
     pub body: Eval,
     pub table: Option<usize>,
+    /// Whether the body reads TLC's registers, or what TLCGet reads of a simulation.
+    pub reads_registers: bool,
     pub keys: Vec<Key>,
     /// The slots the body binds, which a call inside it would overwrite.
     pub slot_start: u32,
     pub slot_end: u32,
     /// For a function: whether an argument is in its domain.
     pub domain: Option<Member>,
+}
+
+/// What the values of a table read of TLC's registers and of the run TLCGet tells of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReadRegisters {
+    writes: u64,
+    is_processing_constants: bool,
+    is_running: bool,
+    action: Option<Id>,
+    counts: (u64, u64, i64),
 }
 
 /// How the engine makes TLCExt's Trace: the shape of a state's record and the variable of each
@@ -306,6 +318,7 @@ pub struct Machine<'p> {
     epoch_count: u64,
     pub(crate) program: &'p Program,
     pub(crate) tables: Vec<MemoTable>,
+    register_tables: Vec<Option<ReadRegisters>>,
     pub(crate) epochs: Vec<EpochCache>,
     bindings: Vec<BoundValue>,
     pub(crate) onces: Vec<Id>,
@@ -560,6 +573,7 @@ impl<'p> Machine<'p> {
                     }
                 })
                 .collect(),
+            register_tables: Vec::new(),
             epochs: (0..program.epoch_count)
                 .map(|_| EpochCache::default())
                 .collect(),
@@ -1591,6 +1605,19 @@ impl<'p> Machine<'p> {
         result
     }
 
+    /// Runs with the slots empty, and gives them back what they held.
+    pub(crate) fn clearing<T>(&mut self, slots: &[u32], run: impl FnOnce(&mut Self) -> T) -> T {
+        let saved: Vec<Id> = slots
+            .iter()
+            .map(|&slot| std::mem::replace(&mut self.locals[slot as usize], EMPTY))
+            .collect();
+        let result = run(self);
+        for (&slot, held) in slots.iter().zip(saved) {
+            self.locals[slot as usize] = held;
+        }
+        result
+    }
+
     pub(crate) fn keeping_slots(&mut self, eval: &Eval, start: u32, end: u32) -> Outcome<Id> {
         match end.saturating_sub(start) {
             0 => return eval(self),
@@ -1637,8 +1664,30 @@ impl<'p> Machine<'p> {
         result
     }
 
+    /// Empties a table whose values read the registers where they changed since it was filled.
+    fn empty_past_change(&mut self, table: usize) {
+        let run = &self.simulation;
+        let read = ReadRegisters {
+            writes: self.registers.writes,
+            is_processing_constants: self.is_processing_constants,
+            is_running: run.is_running,
+            action: run.action,
+            counts: (run.traces, run.generated, run.lengths),
+        };
+        if self.register_tables.len() <= table {
+            self.register_tables.resize(table + 1, None);
+        }
+        if self.register_tables[table] != Some(read) {
+            self.register_tables[table] = Some(read);
+            self.tables[table].restart();
+        }
+    }
+
     #[inline(never)]
     fn call_kept(&mut self, recursive: &Recursive, table: usize) -> Outcome<Id> {
+        if recursive.reads_registers {
+            self.empty_past_change(table);
+        }
         let mut read = [0; 6];
         for (index, &key) in recursive.keys.iter().enumerate() {
             read[index] = self.read_key(key);
