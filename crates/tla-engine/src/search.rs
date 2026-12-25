@@ -3309,6 +3309,11 @@ impl Claims {
         }
     }
 
+    #[inline(always)]
+    fn touch(&self, fingerprint: u64) {
+        table::prefetch(&self.slots[home_slot(fingerprint, self.shift)]);
+    }
+
     fn claim(&self, fingerprint: u64) -> bool {
         if fingerprint == 0 {
             return true;
@@ -3402,6 +3407,10 @@ impl Reached for Candidates<'_> {
     #[inline(always)]
     fn touch(&self, fingerprint: u64) {
         self.before.set.touch(fingerprint);
+        self.seen.touch(fingerprint);
+        if let Some(claims) = self.claims {
+            claims.touch(fingerprint);
+        }
     }
 
     fn find(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>> {
