@@ -2778,6 +2778,22 @@ fn declines_a_string_that_isnt_utf8() {
     }
 }
 
+#[test]
+fn names_the_module_whose_byte_an_obligation_shows() {
+    let directory = write_bytes(&[
+        (
+            "M.tla",
+            b"---- MODULE M ----\nEXTENDS Lib, TLAPS\nTHEOREM \"\xff\" = \"a\" OBVIOUS\n====\n",
+        ),
+        ("Lib.tla", b"---- MODULE Lib ----\nS == \"\xfe\"\n====\n"),
+    ]);
+    let output = run_in(&directory, &["-N", "M.tla"]);
+    assert_eq!(
+        (output.status.code(), stderr(&output)),
+        (Some(1), not_utf8("M.tla"))
+    );
+}
+
 fn run_bytes(text: &[u8], args: &[&str]) -> Output {
     let directory = write_bytes(&[("M.tla", text)]);
     run_in(&directory, &[args, &["M.tla"]].concat())

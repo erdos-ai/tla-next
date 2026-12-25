@@ -976,7 +976,7 @@ fn generate_obligations(
         },
     );
     match &generated {
-        Ok(modules) => not_utf8.check(modules),
+        Ok(modules) => not_utf8.check_modules(modules),
         Err(LoadError::Obligation(error)) => not_utf8.check(error),
         _ => {}
     }
@@ -1056,10 +1056,17 @@ fn generate_obligations(
             )?))
         }
         Err(LoadError::Unsupported(error)) => Err(error),
-        Err(LoadError::Obligation(ObligationError::Proof { exception, .. })) => decline(format!(
+        Err(LoadError::Obligation(error)) => Err(get_generation_error(&error)),
+    }
+}
+
+// tlapm ends with an error in generating or printing an obligation.
+fn get_generation_error(error: &ObligationError) -> Decline {
+    match error {
+        ObligationError::Proof { exception, .. } => Decline(format!(
             "the backtrace tlapm prints as it ends with {exception}"
         )),
-        Err(LoadError::Obligation(error)) => Err(get_obligation_error(&error)),
+        error => get_obligation_error(error),
     }
 }
 
@@ -1083,6 +1090,22 @@ impl NotUtf8 {
             return;
         };
         *self.held.borrow_mut() = self.paths.borrow().get(&byte).cloned();
+    }
+
+    // What an obligation shows is named before what it hides.
+    fn check_modules(&self, modules: &[ModuleObligations]) {
+        if self.paths.borrow().is_empty() {
+            return;
+        }
+        for module in modules {
+            self.check(&(&module.name, &module.location));
+            for obligation in &module.obligations {
+                self.check(&(&obligation.location, &obligation.locus));
+                self.check(&obligation.text());
+                self.check(obligation);
+            }
+            self.check(module);
+        }
     }
 }
 
@@ -1303,7 +1326,12 @@ fn check_modules(
             let mut messages = String::new();
             for obligation in &module.obligations {
                 let fields = if parsed.has("--printallobs") {
-                    vec![format!("obl:{}", obligation.text)]
+                    vec![format!(
+                        "obl:{}",
+                        obligation
+                            .text()
+                            .map_err(|error| get_generation_error(&error))?
+                    )]
                 } else {
                     Vec::new()
                 };
@@ -1929,7 +1957,7 @@ fn prove_module(
                     obligation,
                     "unexpected error",
                     None,
-                ));
+                )?);
             }
         }
     }
@@ -2374,7 +2402,7 @@ fn print_settled(
                 obligation,
                 "user error",
                 toolbox.fingerprint,
-            ));
+            )?);
         }
     }
     Ok(())
@@ -2729,8 +2757,11 @@ fn format_failed_obligation(
     obligation: &PrintedObligation,
     reason: &str,
     fingerprint: Option<&str>,
-) -> String {
-    Toolbox {
+) -> Run<String> {
+    let text = obligation
+        .text()
+        .map_err(|error| get_generation_error(&error))?;
+    Ok(Toolbox {
         print_all: true,
         fingerprint,
     }
@@ -2742,9 +2773,9 @@ fn format_failed_obligation(
             "meth:time-limit: inf".to_owned(),
             format!("reason:{reason}"),
             "already:false".to_owned(),
-            format!("obl:{}", obligation.text),
+            format!("obl:{text}"),
         ],
-    )
+    ))
 }
 
 #[cfg(test)]

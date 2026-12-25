@@ -110,6 +110,21 @@ fn asks_for_one_module_a_round() {
     assert_eq!(keys, ["module:First#1"]);
 }
 
+fn reports_each_obligation_with_its_text() {
+    let source = "---- MODULE M ----\nEXTENDS Naturals, TLAPS\nTHEOREM 1 = 1 OBVIOUS\nTHEOREM 2 = 2 BY SMT\nTHEOREM 3 = 3 BY Zenon\n====\n";
+    let (result, _) = prove_all(&units(source, 0), &[]);
+    let texts: Vec<String> = items(&get(&result, "reports"))
+        .iter()
+        .map(|report| text(&get(report, "text")))
+        .collect();
+    let goals: Vec<&str> = texts
+        .iter()
+        .filter_map(|text| text.trim_end().rsplit("PROVE  ").next())
+        .collect();
+    // Each method cited is a fact of its own to support.
+    assert_eq!(goals, ["1 = 1", "2 = 2", "SMT", "3 = 3", "Zenon"]);
+}
+
 #[test]
 fn declines_a_lone_surrogate_in_the_source_before_reading_a_module() {
     for surrogate in [0xd800, 0xdbff, 0xdc00, 0xdfff] {

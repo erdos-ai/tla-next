@@ -31,6 +31,7 @@ use prove_obligations::tlaps_module::TLAPS_MODULE;
 use tla_next_prover::driver::{Answer, Cache, Report, Status, prove_obligations};
 
 use crate::hooks::HookResult;
+use crate::obligations::get_texts;
 use crate::sources::{Sources, get_text, is_well_formed};
 use crate::value::HostValue;
 
@@ -106,6 +107,7 @@ struct Run {
     key: String,
     modules: Vec<ModuleObligations>,
     obligations: Vec<PrintedObligation>,
+    texts: Vec<String>,
     cache: Cache,
 }
 
@@ -208,14 +210,16 @@ fn load_run(
         Stopped::Needed => get_needed(sources),
         Stopped::Error(error) => get_error(&error),
     })?;
-    let obligations = modules
+    let obligations: Vec<PrintedObligation> = modules
         .iter()
         .flat_map(|module| module.obligations.iter().cloned())
         .collect();
+    let texts = get_texts(&obligations).map_err(|error| get_error(&error))?;
     Ok(Run {
         key,
         modules,
         obligations,
+        texts,
         cache: Cache::default(),
     })
 }
@@ -239,7 +243,15 @@ fn prove_round(run: &mut Run, answers: &HashMap<String, Answer>) -> HostValue {
         Ok(round) => round,
         Err(error) => return get_error(&error),
     };
-    let reports = HostValue::Array(round.reports.iter().map(get_report).collect());
+    let reports = HostValue::Array(
+        // A round reports the obligations from the first on.
+        round
+            .reports
+            .iter()
+            .zip(&run.texts)
+            .map(|(report, text)| get_report(report, text))
+            .collect(),
+    );
     if let Some(error) = round.error {
         let HostValue::Object(mut properties) = get_error(&error) else {
             return HostValue::Undefined;
@@ -309,11 +321,11 @@ fn get_answer(text: &str) -> Option<Answer> {
     })
 }
 
-fn get_report(report: &Report) -> HostValue {
+fn get_report(report: &Report, text: &str) -> HostValue {
     let mut properties = vec![
         ("id", HostValue::Number(report.id as f64)),
         ("location", HostValue::text(&report.location)),
-        ("text", HostValue::text(&report.text)),
+        ("text", HostValue::text(text)),
     ];
     let (status, detail) = match &report.status {
         Status::Proved { prover } => ("proved", Some(("prover", prover))),
