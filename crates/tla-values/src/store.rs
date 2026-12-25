@@ -455,6 +455,26 @@ impl Store {
         }
     }
 
+    /// [`Store::snapshot`] with the `BUILT_AS_FUNCTION` marks as they were at `count`
+    /// ([`Store::mark_count`]), for a store that isn't an overlay.
+    pub fn snapshot_at(&self, count: usize) -> Self {
+        let mut snapshot = self.snapshot();
+        self.move_marks(&mut snapshot, self.mark_count(), count);
+        snapshot
+    }
+
+    /// Marks this store's snapshot, marked as at the count `from`, as at the count `to`.
+    pub fn move_marks(&self, snapshot: &mut Store, from: usize, to: usize) {
+        for &id in &self.marked[from.min(to)..from.max(to)] {
+            let flags = &mut snapshot.meta[id as usize].flags;
+            if from < to {
+                *flags |= BUILT_AS_FUNCTION;
+            } else {
+                *flags &= !BUILT_AS_FUNCTION;
+            }
+        }
+    }
+
     /// An overlay on a store, which interns what the store doesn't hold while the store doesn't
     /// change: each thread of a parallel search evaluates in one of its own.
     pub fn overlay(base: Arc<Store>) -> Store {
@@ -640,6 +660,10 @@ impl Store {
             self.meta[id as usize].flags &= !BUILT_AS_FUNCTION;
         }
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn is_overlay(&self) -> bool {
+        self.base.is_some()
     }
 
     /// Whether a value is an overlay's own, which the overlay lets go of where it is laid again

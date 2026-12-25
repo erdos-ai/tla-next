@@ -657,7 +657,7 @@ impl Run<'_, '_> {
         let walked = (context.init)(machine, &mut |machine: &mut Machine<'_>| {
             machine.deferred = None;
             if let Some(debugger) = machine.debugger() {
-                debugger.state(&machine.store, machine.current(), &[]);
+                debugger.state(&machine.live(), machine.current(), &[]);
             }
             initial.push(machine.current().to_vec());
             Ok(())
@@ -983,7 +983,7 @@ impl Run<'_, '_> {
             let zero = machine.store.int(0)?;
             machine.set_slot(LEVEL_SLOT, zero);
             if let Some(debugger) = machine.debugger() {
-                debugger.trace(&machine.store, &[]);
+                debugger.trace(&machine.live(), Arc::default());
             }
             let one = machine.store.int(1)?;
             {
@@ -1015,7 +1015,7 @@ impl Run<'_, '_> {
             if let Some(debugger) = machine.debugger()
                 && !self.exploration_initials.is_empty()
                 && let GenerationStep::Select(i) =
-                    debugger.generated(&machine.store, None, &self.exploration_initials)
+                    debugger.generated(&machine.live(), None, &self.exploration_initials)
                 && let Some(state) = self.exploration_initials.get(i).cloned()
             {
                 self.exploration_initials.clear();
@@ -1062,8 +1062,8 @@ impl Run<'_, '_> {
             self.deferred.clear();
             machine.deferred = None;
             let predecessors = machine.debugger().map(|debugger| {
-                let states: Vec<_> = (0..path.length).map(|i| path.state(i).to_vec()).collect();
-                debugger.trace(&machine.store, &states);
+                let states: Arc<[_]> = (0..path.length).map(|i| path.state(i).to_vec()).collect();
+                debugger.trace(&machine.live(), Arc::clone(&states));
                 states
             });
             let current = path.last().to_vec();
@@ -1116,7 +1116,7 @@ impl Run<'_, '_> {
                             && let Some(predecessors) = &predecessors
                             && !machine.next().contains(&UNASSIGNED)
                         {
-                            debugger.state(&machine.store, machine.next(), predecessors);
+                            debugger.state(&machine.live(), machine.next(), predecessors);
                         }
                         self.visit(machine, &current, epoch, (level_id, next_level_id))
                     })
@@ -1194,7 +1194,7 @@ impl Run<'_, '_> {
                 index = (index + stride) % count;
             }
             let choice = if let Some(debugger) = machine.debugger() {
-                let choice = debugger.generated(&machine.store, Some(&current), &self.next_states);
+                let choice = debugger.generated(&machine.live(), Some(&current), &self.next_states);
                 if debugger.is_terminated() {
                     return Ok(true);
                 }
