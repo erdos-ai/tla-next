@@ -102,6 +102,28 @@ describe.if(ADDON !== undefined && process.platform !== "win32").each(["node", "
       SPAWN_LIMIT_MS,
     );
 
+    it.if(process.platform === "linux")(
+      "keeps the descriptors of its own event loop from the binary",
+      () => {
+        writeBinary();
+        writeFileSync(getBinary(), '#!/bin/sh\nreadlink /proc/$$/fd/*\n');
+        const targets = run(runtime, []).stdout.split("\n");
+        expect(targets.length).toBeGreaterThan(3);
+        expect(targets.filter((target) => target.startsWith("anon_inode:"))).toEqual([]);
+      },
+      SPAWN_LIMIT_MS,
+    );
+
+    it(
+      "gives the binary a variable that is set but empty",
+      () => {
+        writeBinary();
+        writeFileSync(getBinary(), '#!/bin/sh\nprintf "<%s>" "${TZ-unset}"\n');
+        expect(run(runtime, [], { TZ: "" }).stdout).toBe("<>");
+      },
+      SPAWN_LIMIT_MS,
+    );
+
     it(
       "tells the binary what the runtime knows of the machine",
       () => {

@@ -108,7 +108,8 @@ const execNativeBinary = (addon: NativeAddon, args: string[]) => {
   const environment = Object.entries({
     ...process.env,
     TLA_NEXT_MACHINE: [release, cores, memoryMegabytes, zone, tmpdir()].join("\n"),
-  }).map(([name, value]) => `${name}=${value}`);
+    // Bun gives undefined for a variable that is set but empty.
+  }).map(([name, value]) => `${name}=${value ?? ""}`);
   addon.exec?.(binary, args, environment);
 };
 

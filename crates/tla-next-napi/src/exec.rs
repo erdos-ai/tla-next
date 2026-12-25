@@ -15,6 +15,7 @@ unsafe extern "C" {
 const F_GETFD: c_int = 1;
 const F_SETFD: c_int = 2;
 const F_GETFL: c_int = 3;
+const FD_CLOEXEC: c_int = 1;
 #[cfg(target_os = "macos")]
 const O_NONBLOCK: c_int = 0x4;
 #[cfg(not(target_os = "macos"))]
@@ -71,21 +72,67 @@ fn is_blocking(descriptor: c_int) -> bool {
     flags != -1 && flags & O_NONBLOCK == 0
 }
 
-/// Has the binary inherit what this process did, and returns each descriptor with its flags before.
-/// Node marks the descriptors it inherits to close as it starts another program, up to the first
-/// past 15 that isn't open (`uv_disable_stdio_inheritance`).
+/// Has the binary inherit what this process did, and returns each descriptor it changed with its
+/// flags before. Node marks the descriptors it inherits to close as it starts another program, up
+/// to the first past 15 that isn't open (`uv_disable_stdio_inheritance`), which leaves them looking
+/// like those it opened itself. Bun marks only its own.
 fn keep_descriptors() -> Vec<(c_int, c_int)> {
     let mut kept = Vec::new();
+    if unsafe { fcntl(0, F_GETFD) } & FD_CLOEXEC == 0 {
+        return kept;
+    }
+    let own = get_own_descriptors();
     for descriptor in 0.. {
         let flags = unsafe { fcntl(descriptor, F_GETFD) };
-        if flags != -1 {
-            unsafe { fcntl(descriptor, F_SETFD, 0) };
-            kept.push((descriptor, flags));
-        } else if descriptor > 15 {
+        if flags == -1 && descriptor > 15 {
             break;
+        }
+        if flags != -1 && flags & FD_CLOEXEC != 0 && !own.contains(&descriptor) {
+            unsafe { fcntl(descriptor, F_SETFD, flags & !FD_CLOEXEC) };
+            kept.push((descriptor, flags));
         }
     }
     kept
+}
+
+/// The descriptors past standard error that are the runtime's own by what they are: an event loop's,
+/// and the pipes it holds both ends of. Elsewhere than on Linux, and for any other file it holds
+/// open, the binary inherits them too, and leaves them alone.
+#[cfg(target_os = "linux")]
+fn get_own_descriptors() -> Vec<c_int> {
+    let open: Vec<_> = std::fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let descriptor = entry.file_name().to_str()?.parse().ok()?;
+            let target = std::fs::read_link(entry.path()).ok()?;
+            let is_written = unsafe { fcntl(descriptor, F_GETFL) } & 1 != 0;
+            Some((descriptor, target.to_str()?.to_owned(), is_written))
+        })
+        .collect();
+    find_own(&open)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn get_own_descriptors() -> Vec<c_int> {
+    Vec::new()
+}
+
+/// Those of the open descriptors, each with what it leads to and whether it writes there.
+#[cfg(target_os = "linux")]
+fn find_own(open: &[(c_int, String, bool)]) -> Vec<c_int> {
+    open.iter()
+        .filter(|(descriptor, target, is_written)| {
+            *descriptor > 2
+                && (target.starts_with("anon_inode:")
+                    || target.starts_with("pipe:")
+                        && open
+                            .iter()
+                            .any(|(_, other, writes)| other == target && writes != is_written))
+        })
+        .map(|&(descriptor, ..)| descriptor)
+        .collect()
 }
 
 pub fn exec(binary: &str, args: Vec<String>, environment: Vec<String>) {
@@ -146,6 +193,22 @@ mod tests {
                 .any(|bytes| bytes == loader)
         );
         assert!(can_start());
+    }
+
+    #[test]
+    fn the_runtime_keeps_its_event_loop_and_pipes() {
+        let open = [
+            (0, "pipe:[1]", false),
+            (1, "pipe:[2]", true),
+            (3, "pipe:[2]", true),
+            (4, "/tmp/file", false),
+            (5, "anon_inode:[eventpoll]", true),
+            (6, "pipe:[3]", false),
+            (7, "pipe:[3]", true),
+            (8, "pipe:[4]", false),
+        ]
+        .map(|(descriptor, target, is_written)| (descriptor, target.to_owned(), is_written));
+        assert_eq!(find_own(&open), [5, 6, 7]);
     }
 
     #[test]
