@@ -7008,7 +7008,8 @@ impl<'ir> Evaluator<'ir> {
     /// The texts TLC interns as it computes the startup definitions, the substitutes and then
     /// `definitions` (`processConstantDefns`), past the first `interned` texts the IR ranks, in
     /// order: those Tail, SubSeq, `\o` and ToString make, as `rankString` ranks them, and
-    /// RecordValue's field names where it builds its first record.
+    /// RecordValue's field names where it builds its first record. They are those of the definitions
+    /// the front end keeps: TLC also interns what one that nothing reads makes.
     pub(crate) fn get_startup_texts(
         ir: &Ir,
         definitions: &[Index],
