@@ -1397,6 +1397,8 @@ struct Graph {
     initial_counts: Vec<u64>,
     reals: Option<Vec<Id>>,
     diameters: Vec<u32>,
+    // The counts of the _POSSIBLE predicates once each state was expanded, one after another.
+    possible: Vec<i64>,
     partial: Option<usize>,
     stopped: Option<u64>,
 }
@@ -7977,6 +7979,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 graph.new_counts.push(search.new_states as u32);
                 graph.edge_offsets.push(graph.edges.len() as u32);
                 graph.diameters.push(search.depth.max(1) as u32);
+                graph.possible.extend_from_slice(&search.possible);
             }
             out_degrees[(search.new_states as usize).min(OUT_DEGREE_BUCKETS - 1)] += 1;
             if search.chain_expansions == expanding
@@ -10247,6 +10250,8 @@ fn to_accepted(
         is_raced: machine.program.workers > 1 && (queued > 0 || search.is_trace_contested(state)),
         ..StopCounts::default()
     };
+    let width = search.possible.len();
+    let possible = graph.possible[state * width..(state + 1) * width].to_vec();
     Some(Box::new(Violation {
         kind: ViolationKind::Accepted { violated },
         states: path
@@ -10263,7 +10268,7 @@ fn to_accepted(
         random: None,
         symmetry: None,
         registers: std::mem::take(&mut machine.registers),
-        possible: search.possible.clone(),
+        possible,
         fingerprints: ReplayFingerprints::default(),
         added: None,
         accepted: None,
