@@ -6735,7 +6735,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             .collect();
         let property_terms: Vec<&[Term]> = properties.iter().map(Vec::as_slice).collect();
         let checker = tla_live::Online::new_with_spill(
-            &to_terms(&model.live_formula),
+            &context.live,
             &property_terms,
             settings.spill.as_ref(),
         );
@@ -7056,7 +7056,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             let count = search.states.count();
             // TLC adds an initial state by testing the state predicates of the tableaux' initial
             // nodes, so only their atoms are answered.
-            let asked = tla_live::initially_read(&to_terms(&model.live_formula)).map(|read| {
+            let asked = tla_live::initially_read(&context.live).map(|read| {
                 let mut asked = vec![false; context.atoms.len()];
                 for atom in read {
                     if let Some(is_asked) = asked.get_mut(atom as usize) {
@@ -7076,7 +7076,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             )
             .map_err(Bail)?;
             if let Some(unanswered) = unanswered_at(
-                model,
+                &context.live,
                 &search,
                 &tables,
                 context
@@ -7092,7 +7092,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         .take_while(|&count| count < initial_states.0)
                         .all(|count| count < failing);
                 let replayed = replayed_unanswered(
-                    model,
+                    &context.live,
                     &search,
                     &tables,
                     context
@@ -9102,7 +9102,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             .map(|table| table.unknown.is_none().then_some(&table.answers[..]))
                             .collect();
                         let events = tla_live::added_events_with_spill(
-                            &to_terms(&model.live_formula),
+                            &context.live,
                             &tla_live::Graph {
                                 parents: &search.states.parents.all(count),
                                 edge_offsets: &graph.edge_offsets[..=expanded],
@@ -9155,7 +9155,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         .filter(|_| is_followed || is_deadlock)
                         .and_then(|tables| {
                             unanswered_at(
-                                model,
+                                &context.live,
                                 &search,
                                 tables,
                                 context
@@ -9864,7 +9864,7 @@ fn accepted_at(
         .collect();
     let property_terms: Vec<&[Term]> = properties.iter().map(Vec::as_slice).collect();
     tla_live::find_accepted_with_spill(
-        &to_terms(&model.live_formula),
+        &context.live,
         &property_terms,
         &tla_live::Graph {
             parents: &search.states.parents.all(count),
@@ -10000,7 +10000,7 @@ fn atom_failure(
 }
 
 fn unanswered_at(
-    model: &Model,
+    live: &tla_live::Formula,
     search: &Search<'_, States>,
     tables: &[Table],
     levels: Option<&[bool]>,
@@ -10013,7 +10013,7 @@ fn unanswered_at(
         .map(|table| table.unknown.is_none().then_some(&table.answers[..]))
         .collect();
     tla_live::find_unanswered_with_spill(
-        &to_terms(&model.live_formula),
+        live,
         &tla_live::Graph {
             parents: &search.states.parents.all(count),
             edge_offsets: &graph.edge_offsets[..=expanded],
@@ -10029,7 +10029,7 @@ fn unanswered_at(
 }
 
 fn replayed_unanswered(
-    model: &Model,
+    live: &tla_live::Formula,
     search: &Search<'_, States>,
     tables: &[Table],
     levels: Option<&[bool]>,
@@ -10050,7 +10050,7 @@ fn replayed_unanswered(
         .map(|(state, &parent)| if state < found { 0 } else { parent })
         .collect();
     tla_live::find_unanswered_with_spill(
-        &to_terms(&model.live_formula),
+        live,
         &tla_live::Graph {
             parents: &parents,
             edge_offsets: &graph.edge_offsets[..=0],
@@ -10398,7 +10398,7 @@ fn place_held_prints(
         .map(|table| table.unknown.is_none().then_some(&table.answers[..]))
         .collect();
     let events = tla_live::added_events_with_spill(
-        &to_terms(&model.live_formula),
+        &context.live,
         &tla_live::Graph {
             parents: &search.states.parents.all(count),
             edge_offsets: &graph.edge_offsets[..=expanding + 1],
@@ -10905,7 +10905,7 @@ fn check_liveness(
         .map(|table| table.unknown.is_none().then_some(&table.answers[..]))
         .collect();
     tla_live::check_with_spill(
-        &to_terms(&model.live_formula),
+        &context.live,
         &property_terms,
         &tla_live::Graph {
             parents: &search.states.parents.all(search.states.count()),

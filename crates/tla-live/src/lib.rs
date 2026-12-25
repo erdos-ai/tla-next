@@ -2,8 +2,10 @@ mod checker;
 mod spill;
 mod tableau;
 
+use std::sync::{Arc, OnceLock};
+
 pub use spill::{SPILL_BYTES, SpillTo};
-use tableau::{TermId, Terms};
+use tableau::{Solution, TermId, Terms};
 
 /// A term of the formula, in prefix order: each junction is followed by its operands and each
 /// unary term by its body.
@@ -26,6 +28,42 @@ pub enum Term {
     Next,
     And(u32),
     Or(u32),
+}
+
+/// The fairness and the negated properties as `createLivenessChecker` joins them, in prefix order,
+/// whose tableaux, exponential in the formula, are built once for all the checks of a search.
+pub struct Formula {
+    terms: Vec<Term>,
+    solved: OnceLock<Result<Solved, Declined>>,
+}
+
+struct Solved {
+    terms: Arc<Terms>,
+    solutions: Arc<[Solution]>,
+}
+
+impl Formula {
+    pub fn new(terms: Vec<Term>) -> Self {
+        Self {
+            terms,
+            solved: OnceLock::new(),
+        }
+    }
+
+    fn solved(&self) -> Result<&Solved, Declined> {
+        self.solved
+            .get_or_init(|| {
+                let mut terms = Terms::default();
+                let root = read_formula(&mut terms, &self.terms)?;
+                let solutions = terms.solutions(root)?.into();
+                Ok(Solved {
+                    terms: Arc::new(terms),
+                    solutions,
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
 }
 
 /// A complete search: each state's parent, -1 for an initial state, its steps, those from state
@@ -216,7 +254,7 @@ pub enum Event {
 /// under `-lncheck final`: the first whose tableau node accepts every behavior, which stops TLC's
 /// search there, as a `Verdict::Accepted`.
 pub fn find_accepted(
-    formula: &[Term],
+    formula: &Formula,
     properties: &[&[Term]],
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
@@ -225,7 +263,7 @@ pub fn find_accepted(
 }
 
 pub fn find_accepted_with_spill(
-    formula: &[Term],
+    formula: &Formula,
     properties: &[&[Term]],
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
@@ -247,7 +285,7 @@ pub fn find_accepted_with_spill(
 /// doesn't follow TLC, as at an atom the engine didn't answer or at a node that accepts every
 /// behavior, where TLC's search stops.
 pub fn added_events(
-    formula: &[Term],
+    formula: &Formula,
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
 ) -> Result<Vec<Event>, Declined> {
@@ -255,7 +293,7 @@ pub fn added_events(
 }
 
 pub fn added_events_with_spill(
-    formula: &[Term],
+    formula: &Formula,
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
     spill: Option<&SpillTo>,
@@ -279,17 +317,17 @@ pub struct Online {
 }
 
 fn build_checker(
-    formula: &[Term],
+    formula: &Formula,
     properties: &[&[Term]],
     spill: Option<&SpillTo>,
 ) -> Result<(checker::Checker, Vec<TermId>), Declined> {
-    let mut terms = Terms::default();
-    let root = read_formula(&mut terms, formula)?;
+    let solved = formula.solved()?;
+    let mut terms = Arc::clone(&solved.terms);
     let properties = properties
         .iter()
-        .map(|property| read_formula(&mut terms, property))
+        .map(|property| read_formula(Arc::make_mut(&mut terms), property))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut checker = checker::Checker::new(terms, root)?;
+    let mut checker = checker::Checker::of(terms, Arc::clone(&solved.solutions));
     if let Some(spill) = spill {
         checker.configure_spill(spill);
     }
@@ -297,12 +335,12 @@ fn build_checker(
 }
 
 impl Online {
-    pub fn new(formula: &[Term], properties: &[&[Term]]) -> Result<Online, Declined> {
+    pub fn new(formula: &Formula, properties: &[&[Term]]) -> Result<Online, Declined> {
         Self::new_with_spill(formula, properties, None)
     }
 
     pub fn new_with_spill(
-        formula: &[Term],
+        formula: &Formula,
         properties: &[&[Term]],
         spill: Option<&SpillTo>,
     ) -> Result<Online, Declined> {
@@ -362,18 +400,34 @@ impl Online {
 /// The atoms TLC may evaluate as it adds an initial state to the behavior graphs, by position:
 /// those of the state predicates of each tableau's initial nodes (`LiveChecker.addInitState`).
 /// None where the formula isn't one the checker reads.
-pub fn initially_read(formula: &[Term]) -> Option<Vec<u32>> {
-    let mut terms = Terms::default();
-    let root = read_formula(&mut terms, formula).ok()?;
-    let checker = checker::Checker::new(terms, root).ok()?;
-    Some(checker.initially_read())
+pub fn initially_read(formula: &Formula) -> Option<Vec<u32>> {
+    let Solved { terms, solutions } = formula.solved().ok()?;
+    let mut atoms = Vec::new();
+    let mut pending: Vec<TermId> = solutions
+        .iter()
+        .filter_map(|solution| solution.tableau.as_ref())
+        .flat_map(|tableau| &tableau.nodes[..tableau.initial_count])
+        .flat_map(|node| node.state_predicates.iter().copied())
+        .collect();
+    while let Some(term) = pending.pop() {
+        match terms.kind(term) {
+            tableau::Kind::State(atom) | tableau::Kind::Enabled(atom) => atoms.push(atom),
+            tableau::Kind::Action { atom, enabled } => {
+                atoms.extend([Some(atom), enabled].into_iter().flatten());
+            }
+            _ => pending.extend_from_slice(terms.children(term)),
+        }
+    }
+    atoms.sort_unstable();
+    atoms.dedup();
+    Some(atoms)
 }
 
 /// The first atom the engine didn't answer that TLC evaluates as it adds the states the search
 /// expanded to the behavior graphs, where it may fail, unless TLC stops first at a node that
 /// accepts every behavior.
 pub fn find_unanswered(
-    formula: &[Term],
+    formula: &Formula,
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
 ) -> Option<Unanswered> {
@@ -381,7 +435,7 @@ pub fn find_unanswered(
 }
 
 pub fn find_unanswered_with_spill(
-    formula: &[Term],
+    formula: &Formula,
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
     spill: Option<&SpillTo>,
@@ -487,7 +541,7 @@ pub enum Verdict {
 pub const UNEXPANDED: &str = "a late node of a state the engine didn't expand";
 
 /// Why the native checker leaves the properties to the interpreter.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declined(pub String);
 
 impl From<&str> for Declined {
@@ -629,14 +683,12 @@ pub use checker::trace::TraceCounterexample;
 /// its edges. The first counterexample TLC finds, with the positions of the properties it names
 /// as violated (`Liveness.findViolatedProperties` of the states it prints), or none.
 pub fn check_trace(
-    formula: &[Term],
+    formula: &Formula,
     properties: &[&[Term]],
     source: &Source<'_>,
     trace: &[u32],
 ) -> Result<Option<(TraceCounterexample, Vec<usize>)>, Declined> {
-    let mut terms = Terms::default();
-    let root = read_formula(&mut terms, formula)?;
-    let mut checker = checker::Checker::new(terms, root)?;
+    let (mut checker, _) = build_checker(formula, &[], None)?;
     let Some(found) = checker::trace::check_trace(&mut checker, source, trace)? else {
         return Ok(None);
     };
@@ -673,20 +725,14 @@ pub fn check_trace(
     Ok(Some((found, violated)))
 }
 
-/// How many solutions of a formula TLC checks, which it calls branches and reports as it builds
-/// its liveness checker ("Implied-temporal checking--satisfiability problem has N branches.").
-pub fn count_branches(formula: &[Term]) -> Result<usize, Declined> {
-    let mut terms = Terms::default();
-    let root = read_formula(&mut terms, formula)?;
-    Ok(terms.solutions(root)?.len())
-}
-
 /// The atoms of a formula, in the order TLC's liveness checker asks about them (`atoms` of
 /// `createLivenessChecker`): the state and ENABLED atoms of each solution's checks and then of its
 /// tableau's nodes, as `collectAtoms` meets them, then the rest the checks ask of, as
 /// `collectQuestions` does. An atom is its position in `formula`'s terms, each term standing for
-/// itself; a tautology, which has no solutions, declines.
-pub fn atom_order(formula: &[Term]) -> Result<Vec<u32>, Declined> {
+/// itself; a tautology, which has no solutions, declines. With them, how many solutions TLC checks,
+/// which it calls branches and reports as it builds its liveness checker ("Implied-temporal
+/// checking--satisfiability problem has N branches.").
+pub fn atom_order(formula: &[Term]) -> Result<(Vec<u32>, usize), Declined> {
     let mut terms = Terms::default();
     let root = read_formula(&mut terms, formula)?;
     let solutions = terms.solutions(root)?;
@@ -727,7 +773,7 @@ pub fn atom_order(formula: &[Term]) -> Result<Vec<u32>, Declined> {
             collect(predicate, true, &mut add);
         }
     }
-    Ok(order)
+    Ok((order, solutions.len()))
 }
 
 /// Checks the formula, the fairness and the negated properties as `createLivenessChecker` joins
@@ -738,7 +784,7 @@ pub fn atom_order(formula: &[Term]) -> Result<Vec<u32>, Declined> {
 /// of the behavior graphs, summed over the branches, as TLC counts them once every state is added:
 /// where the check holds or finds a lasso.
 pub fn check(
-    formula: &[Term],
+    formula: &Formula,
     properties: &[&[Term]],
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
@@ -757,7 +803,7 @@ pub fn check(
 }
 
 pub fn check_with_spill(
-    formula: &[Term],
+    formula: &Formula,
     properties: &[&[Term]],
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],

@@ -281,14 +281,11 @@ pub fn simulate_with_files(
         ..crate::machine::SimulationRun::default()
     };
     let live = (!model.live_formula.is_empty()).then(|| {
-        (
-            crate::search::to_terms(&model.live_formula),
-            model
-                .live_properties
-                .iter()
-                .map(|property| crate::search::to_terms(&property.formula))
-                .collect(),
-        )
+        model
+            .live_properties
+            .iter()
+            .map(|property| crate::search::to_terms(&property.formula))
+            .collect()
     });
     let mut run = Run::new(
         &context,
@@ -381,7 +378,7 @@ struct Traits {
     order: Vec<usize>,
     check_deadlock: bool,
     records: ActionRecords,
-    live: Option<(Vec<tla_live::Term>, Vec<Vec<tla_live::Term>>)>,
+    live: Option<Vec<Vec<tla_live::Term>>>,
 }
 
 struct Run<'r, 'c> {
@@ -410,7 +407,7 @@ struct Run<'r, 'c> {
     records: ActionRecords,
     walking: u32,
     incomplete_initial: Option<Vec<Id>>,
-    live: Option<(Vec<tla_live::Term>, Vec<Vec<tla_live::Term>>)>,
+    live: Option<Vec<Vec<tla_live::Term>>>,
     workers: usize,
     tally: Option<(&'c Tally, usize)>,
     lengths_kept: Vec<u32>,
@@ -1432,7 +1429,7 @@ impl Run<'_, '_> {
             diameters: None,
             levels: None,
         };
-        let (formula, properties) = self.live.as_ref().expect("the temporal properties");
+        let properties = self.live.as_ref().expect("the temporal properties");
         let properties: Vec<&[tla_live::Term]> = properties.iter().map(Vec::as_slice).collect();
         let states = crate::spill::Values::from_ids(width, states);
         let found = {
@@ -1444,7 +1441,7 @@ impl Run<'_, '_> {
                 edges: &edges,
             };
             tla_live::check_trace(
-                formula,
+                &context.live,
                 &properties,
                 &tla_live::Source {
                     graph: &graph,
