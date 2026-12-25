@@ -1345,7 +1345,10 @@ impl<'p> Machine<'p> {
                 ThroughKey::Read(key) => self.read_key(key),
                 ThroughKey::Binding(index, is_computed) => {
                     match self.binding_key(index, is_computed) {
-                        UNKEYED => return plain(self),
+                        UNKEYED => {
+                            self.note_unkeyed(table, index);
+                            return plain(self);
+                        }
                         EMPTY => {
                             unread |= 1 << place;
                             UNREAD
@@ -1370,6 +1373,14 @@ impl<'p> Machine<'p> {
             return Ok(known);
         }
         self.lookup_further(table, &read, known, height, inner)
+    }
+
+    // One only this thread's store holds so far may key the table later.
+    fn note_unkeyed(&mut self, table: usize, index: u32) {
+        let known = &self.bindings[index as usize];
+        if known.value == UNKEYED || known.height > 0 {
+            self.tables[table].note_unkeyed();
+        }
     }
 
     #[inline(always)]
@@ -1418,7 +1429,10 @@ impl<'p> Machine<'p> {
                 unreachable!("only a name bound once is left unread");
             };
             read[place] = match self.binding_key(index, true) {
-                UNKEYED => return None,
+                UNKEYED => {
+                    self.note_unkeyed(table, index);
+                    return None;
+                }
                 value => value,
             };
             unread &= !(1 << place);
