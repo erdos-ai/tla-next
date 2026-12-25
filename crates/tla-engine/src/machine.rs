@@ -409,6 +409,10 @@ pub struct Machine<'p> {
     /// Warnings an atom's caller cannot place in TLC's output must stop its evaluation.
     pub(crate) guarding_atom_warnings: bool,
     pub(crate) collecting_atom_warnings: bool,
+    /// Whether the atoms are answered as where nothing warns, and stop once one would.
+    pub(crate) watching_atom_warnings: bool,
+    /// Whether an atom would have warned where its warnings weren't collected.
+    pub(crate) has_atom_warned: bool,
     /// TLC's registers, which TLCSet sets and TLCGet reads.
     pub registers: Registers,
     /// What TLCGet reads of TLC's simulation as it runs, where the machine simulates.
@@ -695,6 +699,8 @@ impl<'p> Machine<'p> {
             guarding_function_body_warnings: false,
             guarding_atom_warnings: false,
             collecting_atom_warnings: false,
+            watching_atom_warnings: false,
+            has_atom_warned: false,
             registers: Registers::default(),
             simulation: SimulationRun::default(),
             is_successor_seen: None,
@@ -1892,6 +1898,16 @@ impl<'p> Machine<'p> {
             return Err(Bail(EVALUATIONS_SPENT));
         }
         self.keeping_slots(&recursive.body, recursive.slot_start, recursive.slot_end)
+    }
+
+    /// Stops an evaluation that would warn where an atom's warnings aren't collected.
+    #[inline(always)]
+    pub(crate) fn guard_atom_warning(&mut self) -> Outcome<()> {
+        if self.guarding_atom_warnings {
+            self.has_atom_warned = true;
+            return Err(Bail(crate::compile::ATOM_WARNING));
+        }
+        Ok(())
     }
 
     pub(crate) fn within_recursion<T>(
