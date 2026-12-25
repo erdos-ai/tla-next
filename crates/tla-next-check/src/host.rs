@@ -8,7 +8,7 @@ use crate::files::FileDescriber;
 use crate::host_path::Platform;
 use crate::overlay::FileOperation;
 use crate::resolve;
-use crate::zone::Zone;
+use crate::zone::{Zone, parse_rule};
 
 /// The machine TLC's banner describes.
 pub struct Machine {
@@ -376,10 +376,36 @@ pub trait Host {
 pub struct SystemHost {
     zone: Zone,
     machine: Machine,
+    temporary: Option<PathBuf>,
     large_region_advice: Option<Advice>,
 }
 
 impl SystemHost {
+    /// The environment variable in which the npm package's CLI describes the machine to the binary
+    /// it becomes: the release, cores, memory in megabytes, time zone as a POSIX TZ rule, or empty
+    /// for the system's, and temporary directory, a line each. JavaScript knows a macOS release and
+    /// time zones without tzdata, and answers for cores and the temporary directory in its own way.
+    pub const DESCRIPTION_VARIABLE: &str = "TLA_NEXT_MACHINE";
+
+    /// The host as `DESCRIPTION_VARIABLE`'s value describes it, or as it was for another value.
+    pub fn described(mut self, description: &str) -> Self {
+        let lines: Vec<&str> = description.splitn(5, '\n').collect();
+        if let [release, cores, memory, zone, temporary] = lines[..]
+            && let (Ok(cores), Ok(memory)) = (cores.parse(), memory.parse())
+            && let rule = parse_rule(zone)
+            && (rule.is_some() || zone.is_empty())
+        {
+            self.machine.release = release.to_owned();
+            self.machine.cores = usize::max(cores, 1);
+            self.machine.memory_megabytes = memory;
+            if let Some(rule) = rule {
+                self.zone = Zone::from_rule(rule);
+            }
+            self.temporary = Some(temporary.into());
+        }
+        self
+    }
+
     pub fn new(large_region_advice: Option<Advice>) -> Self {
         let system = read_trimmed("/proc/sys/kernel/ostype").unwrap_or_else(|| {
             match std::env::consts::OS {
@@ -405,6 +431,7 @@ impl SystemHost {
                 memory_megabytes: get_memory_megabytes(),
                 pid: std::process::id(),
             },
+            temporary: None,
             large_region_advice,
         }
     }
@@ -472,7 +499,7 @@ impl Host for SystemHost {
     }
 
     fn temp_dir(&self) -> PathBuf {
-        std::env::temp_dir()
+        self.temporary.clone().unwrap_or_else(std::env::temp_dir)
     }
 
     fn read_text(&self, path: &Path) -> Option<String> {
@@ -756,5 +783,48 @@ mod parent_runtime_tests {
             ParentRuntime::ModeledTlcMasterJdk21
         );
         assert_eq!(host.modeled_parent_runtime(true), ParentRuntime::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod description_tests {
+    use std::path::Path;
+
+    use super::{Host, SystemHost};
+
+    #[test]
+    fn a_description_replaces_what_the_system_says() {
+        let host = SystemHost::new(None).described("24.1\n3\n512\n<-0300>3:00\n/tmp/a\nb");
+        let machine = host.machine();
+        assert_eq!(
+            (
+                &*machine.release,
+                machine.cores,
+                machine.memory_megabytes,
+                machine.pid
+            ),
+            ("24.1", 3, 512, std::process::id())
+        );
+        assert_eq!(host.temp_dir(), Path::new("/tmp/a\nb"));
+        assert_eq!(host.zone().offset(0), -10_800);
+        let host = SystemHost::new(None).described("24.1\n3\n512\n\n/tmp");
+        assert_eq!(host.zone(), SystemHost::new(None).zone());
+        assert_eq!(host.temp_dir(), Path::new("/tmp"));
+    }
+
+    #[test]
+    fn another_description_changes_nothing() {
+        for description in [
+            "",
+            "24.1\n3\n512\n<-0300>3:00",
+            "24.1\nx\n512\n<-0300>3:00\n/tmp",
+        ] {
+            let host = SystemHost::new(None).described(description);
+            assert_eq!(
+                host.machine().release,
+                SystemHost::new(None).machine().release
+            );
+            assert_eq!(host.temp_dir(), std::env::temp_dir());
+        }
     }
 }

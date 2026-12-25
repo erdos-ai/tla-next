@@ -245,9 +245,11 @@ export interface NativeAddon extends NativeStoreHooks {
     known: [string, SourceValue][],
     machine: NativeMachine,
   ) => NativeCheckSources;
+  // Replaces the process, and returns where it can't. Neither Windows nor WebAssembly has it.
+  exec?: (binary: string, args: string[], environment: string[]) => void;
 }
 
-const ABI_VERSION = 29;
+const ABI_VERSION = 30;
 
 export const ADDON_FILE = "tla-next-engine.node";
 export const WASM_FILE = "tla-next-engine.wasm";

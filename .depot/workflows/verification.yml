@@ -153,12 +153,14 @@ jobs:
               TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/tla-next-engine.node" TLA_NEXT_ENGINE_WASM="$PWD/dist/tla-next-engine.wasm" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts tests/unit/cli-rust-resolution.test.ts tests/unit/prove-driver.test.ts
               bun test tests/unit/prove-workers.test.ts -t "without process.dlopen"
           # Every unit test, with the native engine built by linux-x64-build searching
-          # (tests/setup.ts), its addon loaded in Bun from the sources and in Node from dist.
+          # (tests/setup.ts), its addon loaded in Bun from the sources and in Node from dist. Then the
+          # command line's again, running the native binary as an installed package does.
           - task: Test
             command: |
               cd js
               bun run build
               bun test --parallel
+              TLA_NEXT_TEST_INSTALLED=1 bun test --parallel tests/unit/cli tests/unit/exit-codes tests/unit/state-graph tests/unit/statechart tests/unit/tlapm-cache
           # The binary prints what TLC printed, as recorded, on SANY's corpus and the RECURSIVE grid,
           # and what SANY's XMLExporter printed on SANY's corpus and the XML fixtures, with each flag
           # set.
@@ -189,7 +191,7 @@ jobs:
           # without scripts: the main package without its WebAssembly engine or a platform package
           # exits 255 for want of an engine, naming TLA_NEXT_ENGINE=0, which checks with the
           # interpreter; with the engine as WebAssembly in its dist it searches the model with that,
-          # and with its platform package it loads the addon.
+          # and with its platform package it runs the native binary.
           - task: Packages
             command: |
               cd js
@@ -213,7 +215,7 @@ jobs:
               # The package with the engine as WebAssembly checks without the platform package.
               npm install --ignore-scripts --no-audit --no-fund "$packs/$main"
               npx --no tla-next Commit.cfg | grep -q '251 distinct states found'
-              # With the platform package, its addon checks.
+              # With the platform package, its native binary checks.
               npm install --ignore-scripts --no-audit --no-fund "$packs"/erdos-ai-tla-next-linux-x64-gnu-*.tgz
               npx --no tla-next Commit.cfg | grep -q '251 distinct states found'
               # The platform package's native binary runs with an empty environment, no node or bun.
