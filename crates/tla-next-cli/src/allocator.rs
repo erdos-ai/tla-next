@@ -1,8 +1,9 @@
 // The binary's allocator. Spec trees, exact values and proofs are millions of small blocks that
 // live and die on one thread, which a general malloc serves slowly. Each thread keeps free lists
 // by size class here and takes no lock to use them. Blocks freed on another thread than their own,
-// and the lists of a thread that ends, go to pools that every thread draws on. Large blocks, which
-// hold the search's tables, go to the system allocator as before.
+// and the lists of a thread that ends, go to pools that every thread draws on. Blocks over 1 KB,
+// the search's tables among them, go to the system allocator as before: they are few, and at the
+// even distances of a size class they would compete for the same cache lines.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -10,10 +11,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 const ALIGNMENT: usize = 16;
-const FINE_LIMIT: usize = 512;
-const FINE_CLASSES: usize = FINE_LIMIT / ALIGNMENT;
-const LARGEST: usize = 32 << 10;
-const CLASSES: usize = FINE_CLASSES + 4 * (LARGEST / FINE_LIMIT).ilog2() as usize;
+const LARGEST: usize = 1 << 10;
+const CLASSES: usize = LARGEST / ALIGNMENT;
 const CHUNK_BYTES: usize = 1 << 20;
 const BATCH_BYTES: usize = 32 << 10;
 
@@ -63,31 +62,16 @@ const fn is_small(layout: Layout) -> bool {
 }
 
 const fn class_of(size: usize) -> usize {
-    if size <= FINE_LIMIT {
-        return (size - 1) / ALIGNMENT;
-    }
-    let doubling = (size - 1).ilog2();
-    let quarter = ((size - 1) >> (doubling - 2)) & 3;
-    FINE_CLASSES + 4 * (doubling - FINE_LIMIT.ilog2()) as usize + quarter
+    (size - 1) / ALIGNMENT
 }
 
 const fn size_of_class(class: usize) -> usize {
-    if class < FINE_CLASSES {
-        return (class + 1) * ALIGNMENT;
-    }
-    let coarse = class - FINE_CLASSES;
-    (5 + coarse % 4) << (FINE_LIMIT.ilog2() as usize - 2 + coarse / 4)
+    (class + 1) * ALIGNMENT
 }
 
 const fn batch_of_class(class: usize) -> usize {
     let blocks = BATCH_BYTES / size_of_class(class);
-    if blocks > 128 {
-        128
-    } else if blocks < 2 {
-        2
-    } else {
-        blocks
-    }
+    if blocks > 128 { 128 } else { blocks }
 }
 
 impl Class {
@@ -481,7 +465,7 @@ mod tests {
         for _ in 0..100 {
             let used = std::thread::spawn(|| {
                 // Never freed, so no pool has one and the thread has new memory at hand.
-                let _ = Held::new(9_000, 0, false);
+                let _ = Held::new(900, 0, false);
                 let blocks: Vec<Held> = (0..100).map(|_| Held::new(200, 0, false)).collect();
                 let used: Vec<usize> = blocks.iter().map(|held| held.block.addr()).collect();
                 blocks.into_iter().for_each(Held::free);
