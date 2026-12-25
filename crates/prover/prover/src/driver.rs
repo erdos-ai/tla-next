@@ -75,7 +75,6 @@ pub struct Attempt {
 pub struct Report {
     pub id: usize,
     pub location: String,
-    pub text: String,
     pub status: Status,
     pub attempts: Vec<Attempt>,
 }
@@ -471,7 +470,6 @@ impl Run<'_> {
         Report {
             id: obligation.id,
             location: obligation.location.clone(),
-            text: obligation.text.clone(),
             status,
             attempts,
         }
@@ -1131,7 +1129,6 @@ pub fn prove_obligations_with(
             Err(ObligationError::Unsupported(reason)) => Proving::Settled(Report {
                 id: obligation.id,
                 location: obligation.location.clone(),
-                text: obligation.text.clone(),
                 status: Status::Unsupported { reason },
                 attempts: Vec::new(),
             }),
@@ -1143,7 +1140,6 @@ pub fn prove_obligations_with(
             ) => Proving::Settled(Report {
                 id: obligation.id,
                 location: obligation.location.clone(),
-                text: obligation.text.clone(),
                 status: Status::Failed { reason },
                 attempts: Vec::new(),
             }),
