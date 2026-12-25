@@ -113,7 +113,10 @@ const execNativeBinary = (addon: NativeAddon, args: string[]) => {
 const run = async (args: string[]) => {
   const seeded = args[0] === "tlapm" ? [] : getSeededKeys(args);
   const result = await withReadyEngine((addon) => {
-    if (getEngineAddon() === undefined) execNativeBinary(addon, args);
+    // The binary declines a -userFile it can't put back, such as a terminal or a pipe, which this
+    // process writes only once the check is done.
+    if (getEngineAddon() === undefined && !args.includes("-userFile"))
+      execNativeBinary(addon, args);
     return checkAllSources(addon, args, getMachine(), fileReaders, seeded);
   });
   if (
