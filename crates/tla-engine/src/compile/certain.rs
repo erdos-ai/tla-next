@@ -1,6 +1,7 @@
 //! The names an expression reads wherever TLC and the engine evaluate it, unless it fails first. A
 //! memo table may compute the value of such a name to key the expression by it: the expression
-//! would compute it too. Of any other name TLC may never compute the value (`LazyValue`).
+//! would compute it too. Of any other name TLC may never compute the value (`LazyValue`), so a
+//! table computes one only where that takes no more than a few steps.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -57,6 +58,13 @@ const STRICT_BUILTINS: [&str; 41] = [
 /// The operators that evaluate their second operand only after the first.
 const FIRST_BUILTINS: [&str; 3] = ["/\\", "\\/", "=>"];
 
+/// The operators that take a step or two on the values of their operands.
+const CHEAP_BUILTINS: [&str; 22] = [
+    "=", "#", "/=", "<", ">", "<=", ">=", "=<", "\\leq", "\\geq", "+", "-", "-.", "*", "\\div",
+    "%", "~", "/\\", "\\/", "=>", "Len", "Head",
+];
+
+const CHEAP_NODES: u32 = 24;
 const DEEPEST: u32 = 64;
 
 impl Compiler<'_> {
@@ -102,6 +110,60 @@ impl Compiler<'_> {
             let own = argument_context(argument).primed(is_primed);
             self.collect_certain(argument.expression, &own, found, depth + 1);
         }
+    }
+
+    /// Whether evaluating an expression takes a few steps at most, whatever it reads: it builds,
+    /// searches and calls nothing.
+    pub(super) fn is_cheap(&self, node: NodeId, context: &Context) -> bool {
+        self.spend(node, context, &mut { CHEAP_NODES })
+    }
+
+    fn spend(&self, node: NodeId, context: &Context, left: &mut u32) -> bool {
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        let nodes = match self.node(node).1 {
+            NodeKind::Number(_) | NodeKind::String(_) => return true,
+            NodeKind::Identifier(name) if name.is_local => {
+                return match lookup(&context.scope, name.text).as_deref() {
+                    Some(scope) => match &scope.binding {
+                        Binding::Slot(_) | Binding::Value { lazy: None, .. } => true,
+                        Binding::Argument(argument) => {
+                            self.spend(argument.expression, &argument_context(argument), left)
+                        }
+                        _ => false,
+                    },
+                    None => false,
+                };
+            }
+            NodeKind::Identifier(name) => {
+                return matches!(
+                    name.resolution,
+                    Resolution::Variable(_) | Resolution::Constant(_)
+                );
+            }
+            NodeKind::Apply { name, args } if !name.is_local => match name.resolution {
+                Resolution::Builtin(index)
+                    if CHEAP_BUILTINS.contains(&self.builtin_name(index)) =>
+                {
+                    args.clone()
+                }
+                _ => return false,
+            },
+            kind @ (NodeKind::And(_)
+            | NodeKind::Or(_)
+            | NodeKind::If { .. }
+            | NodeKind::Tuple(_)
+            | NodeKind::Record(_)
+            | NodeKind::Prime(_)
+            | NodeKind::FieldAccess { .. }
+            | NodeKind::FunctionApplication { .. }) => kind.children(),
+            _ => return false,
+        };
+        nodes
+            .into_iter()
+            .all(|node| self.spend(node, context, left))
     }
 
     // The local names, bound outside the expression, that it reads wherever it is evaluated.

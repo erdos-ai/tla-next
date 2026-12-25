@@ -171,7 +171,7 @@ pub(crate) struct BoundName {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThroughKey {
     Read(Key),
-    /// A name bound once, with whether the expression reads it wherever it is evaluated.
+    /// A name bound once, with whether to compute it where its value isn't known.
     Binding(u32, bool),
 }
 
@@ -1199,9 +1199,9 @@ impl<'p> Machine<'p> {
 
     #[inline(always)]
     // The value of a name bound once, to key an expression by. One the expression may leave unread
-    // is computed only where it is read, and keys nothing until then: it may cost more than the
-    // expression, or never end.
-    fn binding_key(&mut self, index: u32, is_certain: bool) -> Option<Id> {
+    // keys nothing until it is read, unless it is cheap: it may cost more than the expression, or
+    // never end.
+    fn binding_key(&mut self, index: u32, is_computed: bool) -> Option<Id> {
         let program = self.program;
         let bound = &program.bindings[index as usize];
         let known = &self.bindings[index as usize];
@@ -1213,7 +1213,7 @@ impl<'p> Machine<'p> {
             let (value, height) = (known.value, known.height);
             return (value != UNKEYED && height == 0 && !self.store.is_own(value)).then_some(value);
         }
-        is_certain.then(|| self.bind_key(index)).flatten()
+        is_computed.then(|| self.bind_key(index)).flatten()
     }
 
     #[inline(never)]
@@ -1268,11 +1268,12 @@ impl<'p> Machine<'p> {
         for (place, &key) in read.iter_mut().zip(keys) {
             *place = match key {
                 ThroughKey::Read(key) => self.read_key(key),
-                ThroughKey::Binding(index, is_certain) => match self.binding_key(index, is_certain)
-                {
-                    Some(value) => value,
-                    None => return plain(self),
-                },
+                ThroughKey::Binding(index, is_computed) => {
+                    match self.binding_key(index, is_computed) {
+                        Some(value) => value,
+                        None => return plain(self),
+                    }
+                }
             };
         }
         let (known, height) = self.tables[table].find(&read);
