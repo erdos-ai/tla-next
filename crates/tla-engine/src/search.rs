@@ -1369,6 +1369,7 @@ const ONLINE_LATE: &str = "a late node where the atoms use TLC's registers";
 const ONLINE_ACCEPTED: &str = "an accepting node where the atoms use TLC's registers";
 const NO_NEXT_STATE: &str = "initial states and no next-state relation";
 const GRAPH_TOO_LARGE: &str = "a state graph too large to keep";
+const ACCEPTED_EARLY: &str = "a state whose tableau node accepts every behavior";
 
 const ATOM_FAILED: &str = "an atom of the temporal properties that may fail to evaluate";
 
@@ -1376,6 +1377,12 @@ const OTHER_STEPS: &str = "the actions took other steps than the next-state rela
 const CANCELLED: &str = "the caller cancelled the search";
 
 const MAXIMUM_GRAPH_STATES: usize = 4_000_000;
+
+// How many states the search expands before it first looks for one whose tableau node accepts every
+// behavior, and by how much the graph grows from one look to the next: what the looks before
+// the last cost together stays under a seventh of it.
+const FIRST_ACCEPTANCE_CHECK: usize = 1 << 12;
+const ACCEPTANCE_CHECK_GROWTH: usize = 8;
 
 #[derive(Default)]
 struct Graph {
@@ -6902,6 +6909,34 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     let mut periodic_time = Duration::ZERO;
     let mut test_live_check_at = settings.test_live_check_at.filter(|_| is_periodic);
     let is_graph_bounded = Cell::new(model.is_recording_graph && !is_periodic);
+    // TLC stops at the first state whose tableau node accepts every behavior as it adds the states
+    // to the behavior graphs (`LiveCheck#addNextState`), even under -lncheck final. The search looks
+    // for one as its graph grows where looking has no effect the run would show, and else once it
+    // ends.
+    let mut accepts_at = (settings.is_violation_reported
+        && model.is_recording_graph
+        && online.is_none()
+        && search.held.is_none()
+        && search.states.key_width.is_none()
+        && !is_symmetric
+        && !is_printing
+        && !is_warning
+        && !is_ranking
+        && !is_debugged
+        && !is_tlc_cache_used
+        && !uses_random
+        && !context.is_live_printing
+        && !context.is_live_search_read
+        && !context.diameter_atoms.contains(&true)
+        && !settings.is_live_checked
+        && !settings.is_continued
+        && !settings.is_dumped
+        && !settings.is_dot_dumped
+        && settings.state_log.is_none()
+        && settings.dfid.is_none()
+        && distributed.is_none()
+        && tla_live::may_accept(&to_terms(&model.live_formula)))
+    .then_some(FIRST_ACCEPTANCE_CHECK);
     let mut periodic_lasso: Option<(Vec<Table>, Liveness, usize)> = None;
     let mut checkpoint_declined: Option<&'static str> = None;
     let result = (|| -> Outcome<()> {
@@ -7792,6 +7827,18 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             checkpoint_possible.clone_from(&search.possible);
             if Some(expanding) == settings.stop_at {
                 return Err(Bail("stopped where TLA_NEXT_STOP_AT asked"));
+            }
+            if accepts_at.is_some_and(|states| expanding >= states) {
+                accepts_at = Some(expanding.saturating_mul(ACCEPTANCE_CHECK_GROWTH));
+                let count = search.states.count();
+                let tables =
+                    graph_tables(&mut machine, &search, expanding, count, None, None, None)
+                        .map_err(Bail)?;
+                if let Some(Some(Verdict::Accepted { .. })) =
+                    accepted_at(model, &context, &search, &tables, expanding, count)
+                {
+                    return Err(Bail(ACCEPTED_EARLY));
+                }
             }
             if is_graph_bounded.get() && search.states.count() > MAXIMUM_GRAPH_STATES {
                 return Err(Bail(GRAPH_TOO_LARGE));
@@ -9314,7 +9361,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 violation.accepted = stop_accepted;
             }
             if is_traced
-                && bail.0 == GRAPH_TOO_LARGE
+                && matches!(bail.0, GRAPH_TOO_LARGE | ACCEPTED_EARLY)
                 && online.is_none()
                 && !is_printing
                 && search.states.key_width.is_none()
@@ -11710,6 +11757,92 @@ Inv == ~(x = 4 /\ y = 3)
                 });
                 assert_eq!(kept, handed, "{name} ({threads}w)");
             }
+        }
+    }
+
+    // The third state's tableau node accepts every behavior, where TLC's search stops: a search of
+    // more states than the first look waits for reports what one that ends before it does.
+    #[test]
+    fn stops_at_an_accepting_node_whatever_lies_past_it() {
+        let ir = |limit: &str| {
+            lower_inline(
+                &format!(
+                    "---- MODULE Accepting ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 1\n\
+                     Next == x' = {limit}\nSpec == Init /\\ [][Next]_x\n\
+                     Stable == [](x > 1 => [](x > 2))\n===="
+                ),
+                "SPECIFICATION Spec\nPROPERTY Stable\n",
+            )
+        };
+        let settings = Settings {
+            is_violation_reported: true,
+            handoff_on_stop: false,
+            ..Settings::default()
+        };
+        let [small, large, endless] = [
+            "IF x < 9 THEN x + 1 ELSE x",
+            "IF x < 9000 THEN x + 1 ELSE x",
+            "x + 1",
+        ]
+        .map(|limit| {
+            let ir = ir(limit);
+            let (reason, violation) =
+                match crate::on_nesting_stack(|| search(&ir, &settings, &mut Quiet)) {
+                    SearchOutcome::Stopped {
+                        reason,
+                        violation: Some(violation),
+                        ..
+                    } => (Some(reason), violation),
+                    SearchOutcome::Complete {
+                        violation: Some(violation),
+                        ..
+                    } => (None, violation),
+                    _ => panic!("{limit}: no violation"),
+                };
+            let counts = &violation.counts;
+            let ViolationKind::Accepted { violated } = &violation.kind else {
+                panic!("{limit}: another violation");
+            };
+            (
+                reason,
+                (
+                    violated.clone(),
+                    format_trace(&violation),
+                    counts.generated,
+                    counts.distinct,
+                    counts.queued,
+                    counts.depth,
+                ),
+            )
+        });
+        assert_eq!(small.0, None);
+        assert_eq!(large, (Some(ACCEPTED_EARLY.to_string()), small.1.clone()));
+        assert_eq!(endless, (Some(ACCEPTED_EARLY.to_string()), small.1));
+    }
+
+    // An atom that reads the search answers a state otherwise once the search went on, so the
+    // search doesn't look for an accepting node before it ends.
+    #[test]
+    fn looks_for_no_accepting_node_early_where_an_atom_reads_the_search() {
+        for read in ["generated", "level", "distinct"] {
+            let ir = lower_inline(
+                &format!(
+                    "---- MODULE Reading ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\n\
+                     Next == x' = x + 1\nSpec == Init /\\ [][Next]_x\n\
+                     Read == [](TLCGet(\"{read}\") > 3 => [](x > 50))\nInv == x < 6000\n===="
+                ),
+                "SPECIFICATION Spec\nPROPERTY Read\nINVARIANT Inv\n",
+            );
+            let settings = Settings {
+                is_violation_reported: true,
+                handoff_on_stop: false,
+                ..Settings::default()
+            };
+            let outcome = crate::on_nesting_stack(|| search(&ir, &settings, &mut Quiet));
+            let SearchOutcome::Stopped { reason, .. } = outcome else {
+                panic!("{read}: a search past the invariant");
+            };
+            assert_ne!(reason, ACCEPTED_EARLY, "{read}");
         }
     }
 

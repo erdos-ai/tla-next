@@ -429,6 +429,12 @@ pub fn may_accept(formula: &[Term]) -> bool {
     build_checker(formula, &[], None).is_ok_and(|(checker, _)| checker.may_accept())
 }
 
+/// Whether some tableau node accepts every behavior, at which `find_accepted` may stop. False where
+/// the formula isn't one the checker reads.
+pub fn may_accept(formula: &[Term]) -> bool {
+    build_checker(formula, &[], None).is_ok_and(|(checker, _)| checker.may_accept())
+}
+
 /// The first atom the engine didn't answer that TLC evaluates as it adds the states the search
 /// expanded to the behavior graphs, where it may fail, unless TLC stops first at a node that
 /// accepts every behavior.
