@@ -420,6 +420,13 @@ pub struct AstManager {
     pub(super) use_pinned_model_values: bool,
 }
 
+fn release_child(ref_counts: &mut [i32], child: Expr, worklist: &mut Vec<Expr>) {
+    ref_counts[child as usize] -= 1;
+    if ref_counts[child as usize] == 0 {
+        worklist.push(child);
+    }
+}
+
 fn get_home_slot(hash: i32, mask: usize) -> usize {
     let mut mixed = hash as u32;
     mixed ^= mixed >> 16;
@@ -884,26 +891,21 @@ impl AstManager {
             }
             if self.kinds[node as usize] != KIND_QUANTIFIER {
                 let end = self.arg_starts[node as usize + 1] as usize;
-                for index in self.arg_starts[node as usize] as usize..end {
-                    self.release_child(self.arg_pool[index], &mut worklist);
+                for child in &self.arg_pool[self.arg_starts[node as usize] as usize..end] {
+                    release_child(&mut self.ref_counts, *child, &mut worklist);
                 }
                 continue;
             }
-            let mut index = 0;
-            while let Some(child) = self.get_child(node, index) {
-                self.release_child(child, &mut worklist);
-                index += 1;
+            let data = self
+                .quantifiers
+                .get(&node)
+                .ok_or_else(|| SmtError::Invariant("the expression is not a quantifier".into()))?;
+            for child in std::iter::once(&data.body).chain(data.annotations()) {
+                release_child(&mut self.ref_counts, *child, &mut worklist);
             }
         }
         self.release_worklist = worklist;
         Ok(())
-    }
-
-    fn release_child(&mut self, child: Expr, worklist: &mut Vec<Expr>) {
-        self.ref_counts[child as usize] -= 1;
-        if self.ref_counts[child as usize] == 0 {
-            worklist.push(child);
-        }
     }
 
     fn delete_node(&mut self, expr: Expr) {
