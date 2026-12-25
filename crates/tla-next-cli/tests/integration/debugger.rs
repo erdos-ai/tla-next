@@ -786,9 +786,7 @@ fn reverses_the_evaluation_of_an_invariant() {
     check.finish(0, "3 distinct states found");
 }
 
-// Building z' marks the value of y' as a function's after the frame of z' was entered with a
-// tuple.
-/// Each of the 61 frames builds 16,384 sets for its argument, which don't pile up as they are shown.
+// Each of the 61 frames builds 16,384 sets for its argument, which don't pile up as they are shown.
 #[cfg(target_os = "linux")]
 #[test]
 fn shows_a_deep_stack_in_bounded_memory() {
@@ -805,6 +803,8 @@ fn shows_a_deep_stack_in_bounded_memory() {
     assert!(peak < 100_000, "{peak} kB");
 }
 
+// Building z' marks the value of y' as a function's after the frame of z' was entered with a
+// tuple.
 #[test]
 fn shows_a_frame_as_it_was_entered() {
     for args in [
