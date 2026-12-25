@@ -35,11 +35,13 @@ pub struct LiveGraph<'g> {
     pub labels: Option<&'g [u32]>,
     /// Whether a state's steps are those TLC's ENABLED finds when it runs an action from it.
     pub is_enabled_exact: bool,
-    /// Whether TLC's predicate evaluation of the next-state relation holds of every step, without
-    /// failing: no walk took the shortcut, and no comparison of a value a walk assigned can fail.
+    /// Whether TLC's predicate evaluation of the next-state relation holds of every step but those
+    /// of the partial state, without failing: no walk took the shortcut, and no comparison of a
+    /// value a walk assigned can fail.
     pub is_next_taken: bool,
     /// The expanded state whose next states failed, whose steps are only those the next-state
-    /// relation took before it failed: ENABLED is evaluated on it, not answered from them.
+    /// relation took before it failed: ENABLED and the actions are evaluated on it, not answered
+    /// from them.
     pub partial: Option<usize>,
     /// Each step's bits of the action atoms made of pieces of Next whose pieces the walks that took
     /// it passed through, where the search recorded them, and how many bytes a step's are.
@@ -1245,6 +1247,11 @@ pub fn answer_atoms(
                                 if index < graph.expanded {
                                     let start = graph.edge_offsets[index] as usize;
                                     let end = graph.edge_offsets[index + 1] as usize;
+                                    let marks = if graph.partial == Some(index) {
+                                        Marks::Unknown
+                                    } else {
+                                        marks
+                                    };
                                     if is_asked && is_repeated {
                                         marks.successors(graph, index, &mut run.marked);
                                     }
@@ -1337,7 +1344,8 @@ pub fn answer_atoms(
                             answers.resize(answers.len() + end - start, UNKNOWN);
                             continue;
                         }
-                        if let Some(taken) = from_steps {
+                        let is_partial = graph.partial == Some(index);
+                        if let Some(taken) = from_steps.filter(|_| !is_partial) {
                             answers.extend((start..end).map(|edge| {
                                 let is_unchanged =
                                     is_state_subscript && graph.edges[edge] as usize == index;
@@ -1347,7 +1355,10 @@ pub fn answer_atoms(
                         }
                         for edge in start..end {
                             let next = graph.edges[edge] as usize;
-                            let is_taken = taken.as_ref().map(|taken| taken.at(edge));
+                            let is_taken = taken
+                                .as_ref()
+                                .filter(|_| !is_partial)
+                                .map(|taken| taken.at(edge));
                             let answer = evaluator.action(
                                 &mut values,
                                 action,
