@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use tla_engine::machine::Registers as EngineRegisters;
 use tla_engine::search::{AcceptedTrace, ContinuedTrace, FinalRegisters, Violation, ViolationKind};
 use tla_engine::symmetry::NamedGroup;
@@ -640,6 +642,8 @@ fn name_violated(
         .collect();
     let property_terms: Vec<&[tla_live::Term]> = properties.iter().map(Vec::as_slice).collect();
     let mut failure = None;
+    // A nested temporal formula asks an atom again at each position it holds from.
+    let mut answered: HashMap<(u32, usize), bool> = HashMap::new();
     let violated = tla_live::violated_on_lasso(
         &property_terms,
         trace.states.len(),
@@ -651,10 +655,13 @@ fn name_violated(
                 | tla_live::Term::Action { atom, .. } => atom,
                 _ => return Err(tla_live::Declined::from("a term that isn't an atom")),
             };
+            if let Some(&answer) = answered.get(&(atom, position)) {
+                return Ok(answer);
+            }
             let states = &trace.states;
             // TLC rebuilt each state as a successor of the one before, so at its position's
             // level, and the cycle's step back reaches the state at the cycle's start.
-            rebuilder
+            let (answer, is_repeatable) = rebuilder
                 .answer_atom(
                     atom,
                     (&states[position].values, position as i32 + 1),
@@ -663,7 +670,11 @@ fn name_violated(
                 .map_err(|Unsupported(reason)| {
                     failure = Some(reason);
                     tla_live::Declined::from("an atom the rebuilder can't answer")
-                })
+                })?;
+            if is_repeatable {
+                answered.insert((atom, position), answer);
+            }
+            Ok(answer)
         },
     );
     violated.map_err(|declined| Unsupported(failure.unwrap_or(declined.0)))
