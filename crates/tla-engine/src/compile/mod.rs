@@ -335,7 +335,7 @@ pub(crate) struct Filter {
     pub set: Eval,
     pub stream: Option<lazy::Reference>,
     pub slots: Vec<u32>,
-    pub tuple: bool,
+    pub binds: nodes::Binds,
     pub predicate: predicate::Test,
     pub reject: Option<predicate::Reject>,
 }
@@ -378,6 +378,9 @@ pub struct Compiled {
     pub(crate) is_in_order: bool,
     pub(crate) are_elements_in_order: bool,
     pub(crate) are_elements_of_elements_in_order: bool,
+    /// For a set: whether TLC is known to hold each of its elements as a `TupleValue`, as a set
+    /// of tuples makes them (`SetOfTuplesValue.elements`), and not as a function equal to one.
+    pub(crate) are_elements_tuples: bool,
     pub(crate) is_boolean: bool,
     pub(crate) is_constant: bool,
     pub(crate) infinite: Option<&'static str>,
@@ -655,6 +658,7 @@ pub(crate) fn leaf(eval: Eval, footprint: Footprint) -> Compiled {
         is_in_order: false,
         are_elements_in_order: false,
         are_elements_of_elements_in_order: false,
+        are_elements_tuples: false,
         is_boolean: false,
         is_constant: false,
         infinite: None,

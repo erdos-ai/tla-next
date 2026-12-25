@@ -1,7 +1,8 @@
 //! Ported from Z3 (src/smt/theory_lra.cpp), MIT license, see z3-license.txt.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
+use prove_decide::IntSet;
 use prove_num::Rational;
 
 use crate::core::ast::{AstManager, Expr};
@@ -65,7 +66,7 @@ pub enum TheoryClosure {
 pub struct TheoryLra {
     pub(crate) var_enodes: Vec<EnodeId>,
     pub(crate) solver: LarSolver<'static>,
-    pub(crate) processed_eqs: HashSet<(Expr, Expr)>,
+    pub(crate) processed_eqs: IntSet<(Expr, Expr)>,
     pub(crate) restart_pairs: Vec<(EnodeId, EnodeId)>,
     pub(crate) one_var: usize,
     pub(crate) zero_var: usize,
@@ -114,7 +115,7 @@ impl TheoryLra {
         TheoryLra {
             var_enodes: Vec::new(),
             solver,
-            processed_eqs: HashSet::new(),
+            processed_eqs: IntSet::default(),
             restart_pairs: Vec::new(),
             one_var: NULL_LPVAR,
             zero_var: NULL_LPVAR,

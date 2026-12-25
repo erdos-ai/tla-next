@@ -73,39 +73,51 @@ impl Applied {
     }
 }
 
+/// A bump shifts what it finds, and shifts add up, so one shift applies all the bumps crossed.
 fn apply_index(substitution: &Substitution, index: isize, from: &ExprNode) -> Result<Applied> {
-    match &**substitution {
-        SubstitutionNode::Shift { amount } => Ok(Applied::Index(amount + index)),
-        SubstitutionNode::Cons { expression, rest } => {
-            if index == 1 {
-                Ok(Applied::Expression(at(
-                    strip_props(expression).core.clone(),
-                    from,
-                )))
-            } else {
-                apply_index(rest, index - 1, from)
+    let mut current = substitution;
+    let mut index = index;
+    let mut crossed: Option<isize> = None;
+    let applied = loop {
+        match &**current {
+            SubstitutionNode::Shift { amount } => break Applied::Index(amount + index),
+            SubstitutionNode::Cons { expression, rest } => {
+                if index == 1 {
+                    break Applied::Expression(at(strip_props(expression).core.clone(), from));
+                }
+                index -= 1;
+                current = rest;
+            }
+            SubstitutionNode::Compose { outer, inner } => {
+                break match apply_index(inner, index, from)? {
+                    Applied::Index(inner_index) => apply_index(outer, inner_index, from)?,
+                    Applied::Expression(expression) => {
+                        Applied::Expression(substitute_expr(outer, &expression)?)
+                    }
+                };
+            }
+            SubstitutionNode::Bump { amount, rest } => {
+                let amount =
+                    isize::try_from(*amount).map_err(|_| ObligationError::assert_failure())?;
+                if index <= amount {
+                    break Applied::Index(index);
+                }
+                crossed = Some(crossed.unwrap_or(0) + amount);
+                index -= amount;
+                current = rest;
             }
         }
-        SubstitutionNode::Compose { outer, inner } => match apply_index(inner, index, from)? {
-            Applied::Index(inner_index) => apply_index(outer, inner_index, from),
-            Applied::Expression(expression) => {
-                Ok(Applied::Expression(substitute_expr(outer, &expression)?))
-            }
-        },
-        SubstitutionNode::Bump { amount, rest } => {
-            let amount = isize::try_from(*amount).map_err(|_| ObligationError::assert_failure())?;
-            if index <= amount {
-                return Ok(Applied::Index(index));
-            }
-            match apply_index(rest, index - amount, from)? {
-                Applied::Index(inner_index) => Ok(Applied::Index(amount + inner_index)),
-                Applied::Expression(expression) => Ok(Applied::Expression(substitute_expr(
-                    &shift(amount),
-                    &expression,
-                )?)),
-            }
+    };
+    let Some(amount) = crossed else {
+        return Ok(applied);
+    };
+    Ok(match applied {
+        Applied::Index(index) => Applied::Index(amount + index),
+        // Even a shift by 0 beta-normalizes the expression.
+        Applied::Expression(expression) => {
+            Applied::Expression(substitute_expr(&shift(amount), &expression)?)
         }
-    }
+    })
 }
 
 pub fn substitute_exprs(substitution: &Substitution, expressions: &[Expr]) -> Result<Vec<Expr>> {
@@ -455,12 +467,12 @@ pub fn shift_expr(amount: isize, expression: &Expr) -> Result<Expr> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::expression::{
         Bound, BoundDomain, Bullet, ExceptPoint, ExceptSpec, Fairness, HypNode, Level, Locus,
         Modal, Param, ParenForm, Quantifier, Selector, Time, Visibility, WhereDefined, expr,
-        located,
+        located, to_index,
     };
     use crate::pragma::OldMethod;
 
@@ -855,7 +867,8 @@ mod tests {
         }
     }
 
-    fn everything() -> Vec<Expr> {
+    /// An expression of each kind.
+    pub(crate) fn everything() -> Vec<Expr> {
         vec![
             ix(1),
             ix(2),
@@ -1144,6 +1157,89 @@ mod tests {
     fn bumps_conses() {
         let substitution = bump_by(1, &cons_all(&[opaque("x"), opaque("y")], shift(-2)));
         assert_eq!(substitute_everything(&substitution), BUMP_CONS);
+    }
+
+    /// One pass per bump, as the definition of a bump reads.
+    fn apply_index_by_layers(
+        substitution: &Substitution,
+        index: isize,
+        from: &ExprNode,
+    ) -> Result<Applied> {
+        match &**substitution {
+            SubstitutionNode::Shift { amount } => Ok(Applied::Index(amount + index)),
+            SubstitutionNode::Cons { expression, .. } if index == 1 => Ok(Applied::Expression(at(
+                strip_props(expression).core.clone(),
+                from,
+            ))),
+            SubstitutionNode::Cons { rest, .. } => apply_index_by_layers(rest, index - 1, from),
+            SubstitutionNode::Compose { outer, inner } => {
+                match apply_index_by_layers(inner, index, from)? {
+                    Applied::Index(inner_index) => apply_index_by_layers(outer, inner_index, from),
+                    Applied::Expression(expression) => {
+                        Ok(Applied::Expression(substitute_expr(outer, &expression)?))
+                    }
+                }
+            }
+            SubstitutionNode::Bump { amount, rest } => {
+                let amount = to_index(*amount);
+                if index <= amount {
+                    return Ok(Applied::Index(index));
+                }
+                match apply_index_by_layers(rest, index - amount, from)? {
+                    Applied::Index(inner_index) => Ok(Applied::Index(amount + inner_index)),
+                    Applied::Expression(expression) => Ok(Applied::Expression(substitute_expr(
+                        &shift(amount),
+                        &expression,
+                    )?)),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_shift_applies_the_bumps_crossed() {
+        let expressions = everything();
+        let mut state = 1_u64;
+        let mut pick = |count: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % count as u64).unwrap_or(0)
+        };
+        let from = located_ix(1, 12);
+        let mut found = 0;
+        for _ in 0..2_000 {
+            let mut substitutions = vec![shift(to_index(pick(4)) - 1)];
+            for _ in 0..pick(9) {
+                let last = substitutions[substitutions.len() - 1].clone();
+                substitutions.push(match pick(8) {
+                    0..3 => cons_substitution(expressions[pick(expressions.len())].clone(), last),
+                    // bump_by would merge it into the bump below.
+                    3..7 => Rc::new(SubstitutionNode::Bump {
+                        amount: pick(3),
+                        rest: last,
+                    }),
+                    _ => Rc::new(SubstitutionNode::Compose {
+                        outer: substitutions[pick(substitutions.len())].clone(),
+                        inner: last,
+                    }),
+                });
+            }
+            let substitution = &substitutions[substitutions.len() - 1];
+            for index in 1..10 {
+                let expected = apply_index_by_layers(substitution, index, &from);
+                found += usize::from(matches!(expected, Ok(Applied::Expression(_))));
+                let print = |applied: Result<Applied>| {
+                    format!("{:?}", applied.and_then(|applied| applied.into_expr(&from)))
+                };
+                assert_eq!(
+                    print(apply_index(substitution, index, &from)),
+                    print(expected),
+                    "#{index} under {substitution:?}"
+                );
+            }
+        }
+        assert!(found > 1_000);
     }
 
     #[test]

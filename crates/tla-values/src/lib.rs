@@ -3,6 +3,7 @@
 //! fails to compare, TLC's FP64 fingerprints of values and states, TLC's text of values, and
 //! `src/transfer.ts`'s encoding of states.
 
+pub mod combinations;
 pub mod fingerprint;
 pub mod json;
 pub mod print;

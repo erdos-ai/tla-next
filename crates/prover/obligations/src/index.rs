@@ -21,6 +21,7 @@ use crate::generate::{LineRange, ModuleSummary, TheoremSummary, create_generator
 use crate::module::{Mule, compare_names, flatten, get_dependencies, get_standard_modules};
 use crate::normalize::{Pipeline, normalize};
 use crate::pragma::OldMethod;
+use crate::printable::is_surely_printable;
 use crate::printer::format_obligation;
 use crate::proof::{Counter, ObligationKind};
 use crate::simplify::create_simplifier;
@@ -37,11 +38,21 @@ pub struct PrintedObligation {
     pub id: usize,
     pub location: String,
     pub locus: Option<Locus>,
-    pub text: String,
     pub kind: ObligationKind,
     pub sequent: Sequent,
     pub method: Option<OldMethod>,
     pub is_enabled_axioms_sound: Option<bool>,
+}
+
+impl PrintedObligation {
+    /// The obligation as tlapm's toolbox messages quote it. Printing it costs about as much as
+    /// generating it, so only what shows the text asks for it.
+    pub fn text(&self) -> Result<String> {
+        match &self.kind {
+            ObligationKind::Error(message) => Ok(message.clone()),
+            _ => Ok(format!("{}\n", format_obligation(&self.sequent, false)?)),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -583,15 +594,17 @@ pub fn load_obligations<
             {
                 continue;
             }
-            let text = match &obligation.kind {
-                ObligationKind::Error(message) => message.clone(),
-                _ => format!("{}\n", format_obligation(&obligation.sequent, false)?),
-            };
+            // The port declines a module with an obligation it can't print, whether or not anything
+            // shows the text.
+            if !matches!(obligation.kind, ObligationKind::Error(_))
+                && !is_surely_printable(&obligation.sequent)
+            {
+                format_obligation(&obligation.sequent, false)?;
+            }
             obligations.push(PrintedObligation {
                 id: index + 1,
                 location: format_locus(location.as_ref()),
                 locus: location,
-                text,
                 kind: obligation.kind,
                 sequent: obligation.sequent,
                 method: obligation.method,
@@ -650,7 +663,7 @@ mod tests {
                     obligation.id,
                     obligation.location.clone(),
                     obligation.kind.clone(),
-                    obligation.text.clone(),
+                    obligation.text().expect("a printable obligation"),
                 )
             })
             .collect()
@@ -1003,7 +1016,7 @@ mod tests {
                 .expect("obligations")
                 .into_iter()
                 .flat_map(|module| module.obligations)
-                .map(|obligation| obligation.text)
+                .map(|obligation| obligation.text().expect("a printable obligation"))
                 .collect::<Vec<_>>();
             assert_eq!(texts, [expected], "{theorem}");
         }

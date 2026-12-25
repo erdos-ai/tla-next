@@ -152,7 +152,11 @@ pub fn get_composite_hash(child_hashes: &[u32], kind_hash: u32) -> u32 {
     }
 }
 
-pub fn ast_array_hash(items: &[u32], get_hash: impl Fn(u32) -> u32, init_value: u32) -> u32 {
+pub fn ast_array_hash<Item: Copy>(
+    items: &[Item],
+    get_hash: impl Fn(Item) -> u32,
+    init_value: u32,
+) -> u32 {
     match items.len() {
         0 => init_value,
         1 => combine_hash(get_hash(items[0]), init_value),

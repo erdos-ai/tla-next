@@ -2,8 +2,10 @@ mod checker;
 mod spill;
 mod tableau;
 
+use std::sync::{Arc, OnceLock};
+
 pub use spill::{SPILL_BYTES, SpillTo};
-use tableau::{TermId, Terms};
+use tableau::{Solution, TermId, Terms};
 
 /// A term of the formula, in prefix order: each junction is followed by its operands and each
 /// unary term by its body.
@@ -26,6 +28,42 @@ pub enum Term {
     Next,
     And(u32),
     Or(u32),
+}
+
+/// The fairness and the negated properties as `createLivenessChecker` joins them, in prefix order,
+/// whose tableaux, exponential in the formula, are built once for all the checks of a search.
+pub struct Formula {
+    terms: Vec<Term>,
+    solved: OnceLock<Result<Solved, Declined>>,
+}
+
+struct Solved {
+    terms: Arc<Terms>,
+    solutions: Arc<[Solution]>,
+}
+
+impl Formula {
+    pub fn new(terms: Vec<Term>) -> Self {
+        Self {
+            terms,
+            solved: OnceLock::new(),
+        }
+    }
+
+    fn solved(&self) -> Result<&Solved, Declined> {
+        self.solved
+            .get_or_init(|| {
+                let mut terms = Terms::default();
+                let root = read_formula(&mut terms, &self.terms)?;
+                let solutions = terms.solutions(root)?.into();
+                Ok(Solved {
+                    terms: Arc::new(terms),
+                    solutions,
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
 }
 
 /// A complete search: each state's parent, -1 for an initial state, its steps, those from state
@@ -216,7 +254,7 @@ pub enum Event {
 /// under `-lncheck final`: the first whose tableau node accepts every behavior, which stops TLC's
 /// search there, as a `Verdict::Accepted`.
 pub fn find_accepted(
-    formula: &[Term],
+    formula: &Formula,
     properties: &[&[Term]],
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
@@ -225,7 +263,7 @@ pub fn find_accepted(
 }
 
 pub fn find_accepted_with_spill(
-    formula: &[Term],
+    formula: &Formula,
     properties: &[&[Term]],
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
@@ -247,7 +285,7 @@ pub fn find_accepted_with_spill(
 /// doesn't follow TLC, as at an atom the engine didn't answer or at a node that accepts every
 /// behavior, where TLC's search stops.
 pub fn added_events(
-    formula: &[Term],
+    formula: &Formula,
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
 ) -> Result<Vec<Event>, Declined> {
@@ -255,7 +293,7 @@ pub fn added_events(
 }
 
 pub fn added_events_with_spill(
-    formula: &[Term],
+    formula: &Formula,
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
     spill: Option<&SpillTo>,
@@ -279,17 +317,17 @@ pub struct Online {
 }
 
 fn build_checker(
-    formula: &[Term],
+    formula: &Formula,
     properties: &[&[Term]],
     spill: Option<&SpillTo>,
 ) -> Result<(checker::Checker, Vec<TermId>), Declined> {
-    let mut terms = Terms::default();
-    let root = read_formula(&mut terms, formula)?;
+    let solved = formula.solved()?;
+    let mut terms = Arc::clone(&solved.terms);
     let properties = properties
         .iter()
-        .map(|property| read_formula(&mut terms, property))
+        .map(|property| read_formula(Arc::make_mut(&mut terms), property))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut checker = checker::Checker::new(terms, root)?;
+    let mut checker = checker::Checker::of(terms, Arc::clone(&solved.solutions));
     if let Some(spill) = spill {
         checker.configure_spill(spill);
     }
@@ -297,12 +335,12 @@ fn build_checker(
 }
 
 impl Online {
-    pub fn new(formula: &[Term], properties: &[&[Term]]) -> Result<Online, Declined> {
+    pub fn new(formula: &Formula, properties: &[&[Term]]) -> Result<Online, Declined> {
         Self::new_with_spill(formula, properties, None)
     }
 
     pub fn new_with_spill(
-        formula: &[Term],
+        formula: &Formula,
         properties: &[&[Term]],
         spill: Option<&SpillTo>,
     ) -> Result<Online, Declined> {
@@ -362,18 +400,40 @@ impl Online {
 /// The atoms TLC may evaluate as it adds an initial state to the behavior graphs, by position:
 /// those of the state predicates of each tableau's initial nodes (`LiveChecker.addInitState`).
 /// None where the formula isn't one the checker reads.
-pub fn initially_read(formula: &[Term]) -> Option<Vec<u32>> {
-    let mut terms = Terms::default();
-    let root = read_formula(&mut terms, formula).ok()?;
-    let checker = checker::Checker::new(terms, root).ok()?;
-    Some(checker.initially_read())
+pub fn initially_read(formula: &Formula) -> Option<Vec<u32>> {
+    let Solved { terms, solutions } = formula.solved().ok()?;
+    let mut atoms = Vec::new();
+    let mut pending: Vec<TermId> = solutions
+        .iter()
+        .filter_map(|solution| solution.tableau.as_ref())
+        .flat_map(|tableau| &tableau.nodes[..tableau.initial_count])
+        .flat_map(|node| node.state_predicates.iter().copied())
+        .collect();
+    while let Some(term) = pending.pop() {
+        match terms.kind(term) {
+            tableau::Kind::State(atom) | tableau::Kind::Enabled(atom) => atoms.push(atom),
+            tableau::Kind::Action { atom, enabled } => {
+                atoms.extend([Some(atom), enabled].into_iter().flatten());
+            }
+            _ => pending.extend_from_slice(terms.children(term)),
+        }
+    }
+    atoms.sort_unstable();
+    atoms.dedup();
+    Some(atoms)
+}
+
+/// Whether some tableau node accepts every behavior, at which `find_accepted` may stop. False where
+/// the formula isn't one the checker reads.
+pub fn may_accept(formula: &Formula) -> bool {
+    build_checker(formula, &[], None).is_ok_and(|(checker, _)| checker.may_accept())
 }
 
 /// The first atom the engine didn't answer that TLC evaluates as it adds the states the search
 /// expanded to the behavior graphs, where it may fail, unless TLC stops first at a node that
 /// accepts every behavior.
 pub fn find_unanswered(
-    formula: &[Term],
+    formula: &Formula,
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
 ) -> Option<Unanswered> {
@@ -381,7 +441,19 @@ pub fn find_unanswered(
 }
 
 pub fn find_unanswered_with_spill(
-    formula: &[Term],
+    formula: &Formula,
+    graph: &Graph<'_>,
+    tables: &[Option<&[u8]>],
+    spill: Option<&SpillTo>,
+) -> Option<Unanswered> {
+    if is_answered(&formula.terms, graph, tables) {
+        return None;
+    }
+    replay_unanswered(formula, graph, tables, spill)
+}
+
+fn replay_unanswered(
+    formula: &Formula,
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
     spill: Option<&SpillTo>,
@@ -395,6 +467,54 @@ pub fn find_unanswered_with_spill(
             answers: &answers,
         },
     )
+}
+
+/// Whether the tables answer every atom of the formula wherever the checker may ask it as it adds
+/// the states the search expanded: a state predicate on any state, an action on the steps of an
+/// expanded state unless its fairness's ENABLED is false there.
+fn is_answered(formula: &[Term], graph: &Graph<'_>, tables: &[Option<&[u8]>]) -> bool {
+    if graph.reals.is_some() || graph.diameters.is_some() || graph.edge_offsets.is_empty() {
+        return false;
+    }
+    let table = |atom: u32| tables.get(atom as usize).copied().flatten();
+    let is_known = |answers: Option<&[u8]>| {
+        answers.is_some_and(|answers| answers.iter().fold(true, |known, &a| known & (a <= 1)))
+    };
+    let expanded = graph.expanded();
+    let mut asked: Vec<Term> = Vec::new();
+    formula.iter().all(|&term| {
+        if asked.contains(&term) {
+            return true;
+        }
+        let is_term_answered = match term {
+            Term::State(atom) | Term::Enabled(atom) => {
+                let reached = match graph.levels {
+                    Some(levels) if levels.get(atom as usize) == Some(&true) => {
+                        graph.edge_offsets[expanded] as usize
+                    }
+                    _ => 0,
+                };
+                table(atom).is_some_and(|table| is_known(table.get(..graph.count() + reached)))
+            }
+            Term::Action { atom, enabled } => {
+                let enabled = enabled.and_then(table);
+                table(atom).is_some_and(|table| {
+                    (0..expanded).all(|state| {
+                        let steps = graph.edge_offsets[state] as usize
+                            ..graph.edge_offsets[state + 1] as usize;
+                        enabled.is_some_and(|enabled| enabled.get(state) == Some(&0))
+                            || is_known(table.get(steps))
+                                && table
+                                    .get(graph.edges.len() + state)
+                                    .is_some_and(|&answer| answer <= 1)
+                    })
+                })
+            }
+            _ => return true,
+        };
+        asked.push(term);
+        is_term_answered
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -427,7 +547,7 @@ pub enum Verdict {
 pub const UNEXPANDED: &str = "a late node of a state the engine didn't expand";
 
 /// Why the native checker leaves the properties to the interpreter.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declined(pub String);
 
 impl From<&str> for Declined {
@@ -569,14 +689,12 @@ pub use checker::trace::TraceCounterexample;
 /// its edges. The first counterexample TLC finds, with the positions of the properties it names
 /// as violated (`Liveness.findViolatedProperties` of the states it prints), or none.
 pub fn check_trace(
-    formula: &[Term],
+    formula: &Formula,
     properties: &[&[Term]],
     source: &Source<'_>,
     trace: &[u32],
 ) -> Result<Option<(TraceCounterexample, Vec<usize>)>, Declined> {
-    let mut terms = Terms::default();
-    let root = read_formula(&mut terms, formula)?;
-    let mut checker = checker::Checker::new(terms, root)?;
+    let (mut checker, _) = build_checker(formula, &[], None)?;
     let Some(found) = checker::trace::check_trace(&mut checker, source, trace)? else {
         return Ok(None);
     };
@@ -613,20 +731,14 @@ pub fn check_trace(
     Ok(Some((found, violated)))
 }
 
-/// How many solutions of a formula TLC checks, which it calls branches and reports as it builds
-/// its liveness checker ("Implied-temporal checking--satisfiability problem has N branches.").
-pub fn count_branches(formula: &[Term]) -> Result<usize, Declined> {
-    let mut terms = Terms::default();
-    let root = read_formula(&mut terms, formula)?;
-    Ok(terms.solutions(root)?.len())
-}
-
 /// The atoms of a formula, in the order TLC's liveness checker asks about them (`atoms` of
 /// `createLivenessChecker`): the state and ENABLED atoms of each solution's checks and then of its
 /// tableau's nodes, as `collectAtoms` meets them, then the rest the checks ask of, as
 /// `collectQuestions` does. An atom is its position in `formula`'s terms, each term standing for
-/// itself; a tautology, which has no solutions, declines.
-pub fn atom_order(formula: &[Term]) -> Result<Vec<u32>, Declined> {
+/// itself; a tautology, which has no solutions, declines. With them, how many solutions TLC checks,
+/// which it calls branches and reports as it builds its liveness checker ("Implied-temporal
+/// checking--satisfiability problem has N branches.").
+pub fn atom_order(formula: &[Term]) -> Result<(Vec<u32>, usize), Declined> {
     let mut terms = Terms::default();
     let root = read_formula(&mut terms, formula)?;
     let solutions = terms.solutions(root)?;
@@ -667,7 +779,7 @@ pub fn atom_order(formula: &[Term]) -> Result<Vec<u32>, Declined> {
             collect(predicate, true, &mut add);
         }
     }
-    Ok(order)
+    Ok((order, solutions.len()))
 }
 
 /// Checks the formula, the fairness and the negated properties as `createLivenessChecker` joins
@@ -678,7 +790,7 @@ pub fn atom_order(formula: &[Term]) -> Result<Vec<u32>, Declined> {
 /// of the behavior graphs, summed over the branches, as TLC counts them once every state is added:
 /// where the check holds or finds a lasso.
 pub fn check(
-    formula: &[Term],
+    formula: &Formula,
     properties: &[&[Term]],
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
@@ -697,7 +809,7 @@ pub fn check(
 }
 
 pub fn check_with_spill(
-    formula: &[Term],
+    formula: &Formula,
     properties: &[&[Term]],
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
@@ -761,4 +873,111 @@ pub fn check_with_spill(
         },
         size,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_the_replay_only_where_it_leaves_no_atom_unanswered() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let action = Term::Action {
+            atom: 2,
+            enabled: Some(1),
+        };
+        let fairness = [
+            Term::And(2),
+            Term::Always,
+            Term::Eventually,
+            Term::Or(2),
+            Term::Not,
+            Term::Enabled(1),
+            action,
+        ];
+        let properties: [&[Term]; 4] = [
+            // The negations of []<>P, P ~> Q, []P and [](P => <>ENABLED A).
+            &[Term::Not, Term::Always, Term::Eventually, Term::State(0)],
+            &[
+                Term::Eventually,
+                Term::And(2),
+                Term::State(0),
+                Term::Always,
+                Term::Not,
+                Term::State(3),
+            ],
+            &[Term::Not, Term::Always, Term::State(0)],
+            &[
+                Term::Eventually,
+                Term::And(2),
+                Term::State(0),
+                Term::Always,
+                Term::Not,
+                Term::Enabled(1),
+            ],
+        ];
+        let (mut skipped, mut skipped_with_unknown, mut unanswered) = (0, 0, 0);
+        for _ in 0..20_000 {
+            let count = 1 + random(4);
+            let expanded = random(count + 1);
+            let mut offsets = vec![0u32];
+            let mut edges = Vec::new();
+            for _ in 0..expanded {
+                edges.extend((0..random(3)).map(|_| random(count) as u32));
+                offsets.push(edges.len() as u32);
+            }
+            let parents: Vec<i32> = (0..count).map(|state| -i32::from(state == 0)).collect();
+            let fingerprints: Vec<u64> = (0..count).map(|_| random(1 << 20) as u64).collect();
+            let levels = [random(2) == 1, false, false, false];
+            let unknown_one_in = [2, 12, 1000][random(3)];
+            let mut table = |length: usize| -> Vec<u8> {
+                (0..length)
+                    .map(|_| match random(unknown_one_in) {
+                        0 => 2,
+                        _ => random(2) as u8,
+                    })
+                    .collect()
+            };
+            let p = table(count + if levels[0] { edges.len() } else { 0 });
+            let enabled = table(count);
+            let mut steps = table(edges.len() + count);
+            let q = table(count);
+            for state in (0..count).filter(|&state| enabled[state] == 0) {
+                steps[edges.len() + state] = 2;
+                if state < expanded {
+                    steps[offsets[state] as usize..offsets[state + 1] as usize].fill(2);
+                }
+            }
+            let tables = [
+                Some(&p[..]),
+                Some(&enabled[..]),
+                (random(20) != 0).then_some(&steps[..]),
+                Some(&q[..]),
+            ];
+            let graph = Graph {
+                parents: &parents,
+                edge_offsets: &offsets,
+                edges: &edges,
+                fingerprints: &fingerprints,
+                reals: None,
+                diameters: None,
+                levels: levels[0].then_some(&levels[..]),
+            };
+            let formula = [&fairness[..], properties[random(properties.len())]].concat();
+            let replayed = replay_unanswered(&Formula::new(formula.clone()), &graph, &tables, None);
+            unanswered += usize::from(replayed.is_some());
+            if is_answered(&formula, &graph, &tables) {
+                assert_eq!(replayed, None, "{formula:?} {tables:?}");
+                skipped += 1;
+                skipped_with_unknown += usize::from(steps.contains(&2));
+            }
+        }
+        assert!(skipped > 1000 && skipped_with_unknown > 1000 && unanswered > 1000);
+    }
 }

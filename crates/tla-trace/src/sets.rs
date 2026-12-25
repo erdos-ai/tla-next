@@ -1,12 +1,14 @@
 use std::cmp::Ordering;
 use std::rc::Rc;
 
+use tla_values::combinations::Combinations;
+
 use crate::eval::Predicate;
 use crate::print::{format_pretty, format_value, print_order};
 use crate::value::{
-    Class, Evaluated, Lazy, SetClass, Value, compare, elements, equals, fail, fail_coded,
-    fail_runtime, failing_comparisons, find_key, is_enumerable, mark_unnormalized, print_failure,
-    set_of, unnormalized, unsorted_failure,
+    Class, Evaluated, Lazy, SetClass, Value, are_plain_atoms, compare, elements, equals, fail,
+    fail_coded, fail_runtime, failing_comparisons, find_key, is_enumerable, mark_unnormalized,
+    print_failure, set_of, unnormalized, unsorted_failure,
 };
 
 pub(crate) const UNION_NON_SET: &str = "enumerated the union of a value that isn't a set";
@@ -115,6 +117,56 @@ pub(crate) fn has_null_parts(lazy: &Lazy) -> Evaluated<bool> {
     })
 }
 
+/// The subsets of a set of plain atoms in the order its power set's elements sort in.
+pub(crate) struct Subsets {
+    base: Rc<Vec<Value>>,
+    combinations: Combinations,
+}
+
+impl Subsets {
+    pub(crate) fn new(base: Rc<Vec<Value>>) -> Subsets {
+        Subsets {
+            combinations: Combinations::new(base.len()),
+            base,
+        }
+    }
+}
+
+impl Iterator for Subsets {
+    type Item = Value;
+
+    fn next(&mut self) -> Option<Value> {
+        let positions = self.combinations.advance()?;
+        Some(Value::set(
+            positions
+                .iter()
+                .map(|&position| self.base[position].clone())
+                .collect(),
+        ))
+    }
+}
+
+/// The base of a power set that `elements` enumerates without a failure or an effect but the walk
+/// it counts, where its caller takes the subsets in that order without building them all: one TLC
+/// holds as a set enumeration or an interval, of at most 20 plain atoms.
+pub(crate) fn plain_power_set_base(set: &Value) -> Option<Rc<Vec<Value>>> {
+    let Value::Lazy(lazy) = set else {
+        return None;
+    };
+    let Lazy::Subset(base) = &***lazy else {
+        return None;
+    };
+    if !matches!(base, Value::Set(_) | Value::Interval(..)) {
+        return None;
+    }
+    if cardinality(base).ok()? > 20 {
+        return None;
+    }
+    let base = elements(base).ok().filter(|base| are_plain_atoms(base))?;
+    count_ordered_walk();
+    Some(base)
+}
+
 fn enumerate_lazy(
     lazy: &Lazy,
     finish_product: fn(Vec<Value>) -> Evaluated<Vec<Value>>,
@@ -137,6 +189,9 @@ fn enumerate_lazy(
             let base = elements(base)?;
             if base.len() > 20 {
                 return fail("a power set too large to build");
+            }
+            if are_plain_atoms(&base) {
+                return Ok(Subsets::new(base).collect());
             }
             let mut subsets = Vec::with_capacity(1 << base.len());
             for mask in 0u32..(1 << base.len()) {
@@ -2600,6 +2655,68 @@ mod tests {
             .message
             .expect("TLC's message")
             .text
+    }
+
+    #[test]
+    fn takes_a_power_sets_subsets_in_the_order_they_sort_in() {
+        let mut store = tla_values::Store::new();
+        for length in 0..=8 {
+            let base = Value::Interval(1, length, Some(SetClass::Interval));
+            let power_set = Value::lazy(Lazy::Subset(base.clone()));
+            let masks = (0u32..1 << length)
+                .map(|mask| {
+                    Value::set(
+                        (0..length)
+                            .filter(|bit| mask & 1 << bit != 0)
+                            .map(|bit| Value::Int(bit + 1))
+                            .collect(),
+                    )
+                })
+                .collect();
+            let sorted = Value::set(sorted(masks).expect("sets of integers"));
+            let walks = ordered_walks();
+            let enumerated = Value::set(elements(&power_set).expect("the subsets").to_vec());
+            let base = plain_power_set_base(&power_set).expect("a plain base");
+            assert_eq!(ordered_walks(), walks + 2);
+            let streamed = Value::set(Subsets::new(base).collect());
+            let text = format_value(&sorted);
+            assert_eq!(format_value(&enumerated), text);
+            assert_eq!(format_value(&streamed), text);
+
+            let numbers: Vec<_> = (1..=length)
+                .map(|number| store.int(i64::from(number)).unwrap())
+                .collect();
+            let subsets: Vec<_> = (0u32..1 << length)
+                .map(|mask| {
+                    let subset: Vec<_> = (0..length as usize)
+                        .filter(|bit| mask & 1 << bit != 0)
+                        .map(|bit| numbers[bit])
+                        .collect();
+                    store.set_of_sorted(&subset)
+                })
+                .collect();
+            let held = store.set_of(&subsets).unwrap();
+            assert!(crate::value::matches(&store, held, &power_set));
+            assert!(crate::value::matches(&store, held, &sorted));
+            assert!(!crate::value::matches(
+                &store,
+                numbers.first().copied().unwrap_or(0),
+                &power_set
+            ));
+            for (index, _) in subsets.iter().enumerate() {
+                let mut other = subsets.clone();
+                let stray = store.int(100).unwrap();
+                other[index] = store.set_of_sorted(&[stray]);
+                let other = store.set_of(&other).unwrap();
+                assert!(!crate::value::matches(&store, other, &power_set));
+            }
+        }
+        let name = Rc::new(Text {
+            units: "m".encode_utf16().collect(),
+            rank: 0,
+        });
+        let names = Value::set(vec![Value::Model(name)]);
+        assert!(plain_power_set_base(&Value::lazy(Lazy::Subset(names))).is_none());
     }
 
     #[test]
