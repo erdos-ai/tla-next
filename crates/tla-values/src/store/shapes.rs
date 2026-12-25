@@ -41,7 +41,8 @@ struct PairHasher(u64);
 
 impl Hasher for PairHasher {
     fn finish(&self) -> u64 {
-        self.0
+        // The product's low bits, which pick a bucket, say nothing of the pair's high half.
+        self.0 ^ (self.0 >> 32)
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -313,6 +314,18 @@ impl Store {
         };
         let element = self.shape_of(element);
         Some(self.shapes.join(element, elements)).filter(|&joined| joined != NONE)
+    }
+
+    /// The class of the elements of every set in a set of sets, where they have one.
+    pub(super) fn shape_in_sets(&mut self, sets: Id) -> Option<Shape> {
+        let shape = self.shape_of(sets);
+        let Some(&Term::Set(inner)) = self.shapes.term(shape) else {
+            return None;
+        };
+        match self.shapes.term(inner) {
+            Some(&Term::Set(elements)) => Some(elements),
+            _ => None,
+        }
     }
 
     pub(super) fn note_set_shape(&mut self, set: Id, elements: Shape) {

@@ -5104,6 +5104,9 @@ impl Compiler<'_> {
                     &outer,
                     |machine, sets| {
                         let sets = expect_set(machine, sets, "expected a set")?;
+                        if let Some(union) = machine.store.union_of(sets) {
+                            return Ok(union);
+                        }
                         let mut result = EMPTY_SET;
                         for index in 0..machine.store.size_of(sets) {
                             let set = expect_set(

@@ -94,6 +94,8 @@ pub(crate) const EMPTY_SLOT: Id = Id::MAX;
 const INSERTION_LENGTH: usize = 16;
 const LINEAR_SIZE: usize = 16;
 const SCANNED_SIZE: usize = 256;
+/// From how many sets on merging them at once repays telling whether their elements compare.
+pub const MANY_SETS: usize = 8;
 const SHORT_SCALAR_SET: usize = 16;
 const SCAN_LANES: usize = 8;
 
@@ -2225,6 +2227,89 @@ impl Store {
         let capacity = (left_size + right_size) as usize;
         let (merged, length) = self.merge(left, right, capacity, Merge::Union)?;
         Ok(self.finish_merge(merged, length, &[left, right]))
+    }
+
+    /// `UNION sets`, where the elements of `sets` are sets and no comparison of two of their
+    /// elements can fail, so that the order it compares them in doesn't show. Elsewhere, and of
+    /// fewer than [`MANY_SETS`], `None`.
+    pub fn union_of(&mut self, sets: Id) -> Option<Id> {
+        if (self.size_of(sets) as usize) < MANY_SETS {
+            return None;
+        }
+        let elements = self.shape_in_sets(sets)?;
+        let sets = self.set_elements(sets).to_vec();
+        let union = self.union_comparable(&sets);
+        if self.size_of(union) > 0 {
+            self.note_set_shape(union, elements);
+        }
+        Some(union)
+    }
+
+    /// The union of sets no two of whose elements fail to compare. It merges each with those
+    /// before it only once they are at most twice as long, so an element is moved a logarithmic
+    /// number of times, and interns the union alone.
+    pub fn union_comparable(&mut self, sets: &[Id]) -> Id {
+        let sets: Vec<Id> = sets
+            .iter()
+            .copied()
+            .filter(|&set| self.size_of(set) > 0)
+            .collect();
+        match sets[..] {
+            [] => return EMPTY_SET,
+            [set] => return set,
+            [left, right] => {
+                return self
+                    .union(left, right)
+                    .expect("elements that compare without failing");
+            }
+            _ => {}
+        }
+        let mut words = take(&mut self.scratch);
+        let mut merged = take(&mut self.sort_scratch);
+        words.clear();
+        let mut starts: Vec<usize> = Vec::new();
+        for (index, &set) in sets.iter().enumerate() {
+            starts.push(words.len());
+            words.extend_from_slice(self.set_elements(set));
+            let is_last = index + 1 == sets.len();
+            while let [.., left, right] = starts[..]
+                && (is_last || right - left < 2 * (words.len() - right))
+            {
+                self.merge_last(&mut words, &mut merged, left, right);
+                starts.pop();
+            }
+        }
+        self.sort_scratch = merged;
+        let length = words.len();
+        self.finish_merge(words, length, &sets)
+    }
+
+    // Merges the sorted runs from `left` and from `right` on, the last two of `words`.
+    fn merge_last(
+        &mut self,
+        words: &mut Vec<u32>,
+        merged: &mut Vec<u32>,
+        left: usize,
+        right: usize,
+    ) {
+        merged.clear();
+        let (mut low, mut high) = (left, right);
+        while low < right && high < words.len() {
+            let (first, second) = (words[low], words[high]);
+            let is_same = first == second;
+            let is_first = is_same
+                || self
+                    .compare(first, second)
+                    .expect("elements that compare without failing")
+                    < 0;
+            merged.push(if is_first { first } else { second });
+            low += usize::from(is_first);
+            high += usize::from(is_same || !is_first);
+        }
+        merged.extend_from_slice(&words[low..right]);
+        merged.extend_from_slice(&words[high..]);
+        words.truncate(left);
+        words.extend_from_slice(merged);
     }
 
     fn with_comparable_element(&mut self, set: Id, element: Id) -> Outcome<Option<Id>> {

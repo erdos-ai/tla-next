@@ -7,7 +7,7 @@ use common::workload;
 use tla_values::combinations::Combinations;
 use tla_values::store::{
     Bail, EMPTY_SET, EMPTY_TUPLE, FALSE, INTERVAL_KEYS, Id, KIND_INT, KIND_SET, KIND_TUPLE,
-    RECORD_KEYS, ShapeJoin, Store, TRUE,
+    MANY_SETS, RECORD_KEYS, ShapeJoin, Store, TRUE,
 };
 
 fn utf16(text: &str) -> Vec<u16> {
@@ -667,6 +667,66 @@ fn builds_one_set_from_any_order_of_its_elements() {
             assert_eq!(store.is_member(element, set), Ok(true));
         }
     }
+}
+
+// UNION of a set of sets, against the unions of its elements one after another, which it is wherever
+// none of their comparisons can fail, and it is told of nothing else.
+#[test]
+fn unites_many_sets_as_the_unions_of_them_in_turn() {
+    let mut store = Store::new();
+    let texts = [
+        "a", "b", "zz", "c", "é", "\u{3b1}", "m1", "m2", "A_x", "A_y", "B_z",
+    ]
+    .map(utf16);
+    store.reset(texts.iter().map(Vec::as_slice));
+    let mut random = Random(0x9e3779b9);
+    let mut united = 0;
+    for _ in 0..if cfg!(miri) { 30 } else { 4_000 } {
+        let depth = random.next(3) as u32;
+        let spread = 1 + random.next(60) as i64;
+        let is_generated = random.next(2) == 0;
+        let sets: Vec<Id> = (0..random.next(40))
+            .map(|_| {
+                let elements: Vec<Id> = (0..random.next(9))
+                    .map(|_| {
+                        if is_generated {
+                            return generate(&mut store, &mut random, depth);
+                        }
+                        let number = store.int(random.next(spread as u64) as i64).unwrap();
+                        store.tuple_of(&[number, TRUE])
+                    })
+                    .collect();
+                store.set_of(&elements).unwrap_or(EMPTY_SET)
+            })
+            .collect();
+        let Ok(outer) = store.set_of(&sets) else {
+            continue;
+        };
+        let elements = store.set_elements(outer).to_vec();
+        let folded = elements
+            .iter()
+            .try_fold(EMPTY_SET, |union, &set| store.union(union, set));
+        if let Some(union) = store.union_of(outer) {
+            assert_eq!(folded, Ok(union));
+            assert_eq!(store.union_comparable(&sets), union);
+            united += 1;
+        }
+    }
+    assert!(united > if cfg!(miri) { 5 } else { 1_000 }, "{united}");
+    // Sets of as many sizes sort without a comparison of their elements, which their union fails.
+    let mut sets: Vec<Id> = (1..=MANY_SETS as i64)
+        .map(|size| {
+            let numbers = ints(&mut store, &(0..size).collect::<Vec<_>>());
+            store.set_of(&numbers).unwrap()
+        })
+        .collect();
+    let outer = store.set_of(&sets).unwrap();
+    assert_eq!(store.union_of(outer), sets.last().copied());
+    let text = str(&mut store, "a");
+    sets[0] = store.set_of(&[text]).unwrap();
+    let outer = store.set_of(&sets).unwrap();
+    assert_eq!(store.union_of(outer), None);
+    assert!(store.union(sets[0], sets[1]).is_err());
 }
 
 #[test]
