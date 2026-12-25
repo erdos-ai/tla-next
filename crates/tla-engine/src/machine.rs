@@ -1460,8 +1460,7 @@ impl<'p> Machine<'p> {
         {
             let key = order_key(read, unread);
             let key = &key[..=read.len()];
-            // The caller found none for the first.
-            if after == kept_before || self.tables[order].find(key).0 == EMPTY {
+            if self.tables[order].find(key).0 == EMPTY {
                 self.tables[order].set(key, place as u32);
             }
             if value == UNKEYED {

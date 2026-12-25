@@ -1170,7 +1170,8 @@ pub struct Compiler<'a> {
     null_substituted: Vec<NodeId>,
     /// The local names each expression reads wherever it is evaluated (`certain_locals`).
     certain_locals: HashMap<NodeId, Rc<HashSet<TextId>>>,
-    /// The names bound once that take a few steps to compute (`is_cheap`).
+    /// The names bound once that take a few steps to compute (`is_cheap`,
+    /// `is_modest`).
     cheap_bindings: HashSet<u32>,
     variable_extent: usize,
     at: TextId,
@@ -2258,7 +2259,9 @@ impl<'a> Compiler<'a> {
         }
         let scope = argument_context(argument).scope;
         let is_key = !self.tells_its_reads(argument.expression, &scope, 0);
-        let is_cheap = self.is_cheap(argument.expression, &argument_context(argument));
+        let own = argument_context(argument);
+        let is_cheap =
+            self.is_cheap(argument.expression, &own) || self.is_modest(argument.expression, &own);
         let is_read = compiled.is_hashed
             || is_key
                 && (!is_cheap

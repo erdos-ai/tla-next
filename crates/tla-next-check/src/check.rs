@@ -7595,7 +7595,7 @@ IsSimpleCycle(S, r) ==
         // values.
         let ir = lower(
             "Behind",
-            "---- MODULE Behind ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nSm(p, q) == Cardinality({k \\in 1..4 : k * k = p + q})\nV == LET b == Sm(x + y, z) % 2\n     IN Cardinality({k \\in 1..3 : k < 5 /\\ Long(30, k, b, k, k, k, k) > 2})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 3 /\\ z' = (z + 1) % 101\nInv == V < 8\n====\n",
+            "---- MODULE Behind ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nSm(p, q) == Cardinality({k \\in 1..90 : k * k = p + q})\nV == LET b == Sm(x + y, z) % 2\n     IN Cardinality({k \\in 1..3 : k < 5 /\\ Long(30, k, b, k, k, k, k) > 2})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 3 /\\ z' = (z + 1) % 101\nInv == V < 8\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         );
         let settings = Settings {
@@ -7613,7 +7613,7 @@ IsSimpleCycle(S, r) ==
             let ir = lower(
                 "Empty",
                 &format!(
-                    "---- MODULE Empty ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nSm(p, q) == Cardinality({{k \\in 1..4 : k * k = p + q}})\nLate(a, b) == UNION {{{{k}} : k \\in {{j \\in 1..4 : j * j > 20 + a + b}}}}\nV == LET p == Late(x, y)\n         b == Sm(x + y, z) % 2\n         {others}\n     IN Cardinality({{k \\in 1..3 : k < 5 /\\ (k \\in p \\/ k + 1 \\in p \\/ Long(30, k, b, k, k, k, k) > 2{})}})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 3 /\\ z' = (z + 1) % 101\nInv == V < 8\n====\n",
+                    "---- MODULE Empty ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nSm(p, q) == Cardinality({{k \\in 1..90 : k * k = p + q}})\nLate(a, b) == UNION {{{{k}} : k \\in {{j \\in 1..90 : j * j > 20000 + a + b}}}}\nV == LET p == Late(x, y)\n         b == Sm(x + y, z) % 2\n         {others}\n     IN Cardinality({{k \\in 1..3 : k < 5 /\\ (k \\in p \\/ k + 1 \\in p \\/ Long(30, k, b, k, k, k, k) > 2{})}})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 3 /\\ z' = (z + 1) % 101\nInv == V < 8\n====\n",
                     if others.is_empty() {
                         ""
                     } else {
@@ -7628,6 +7628,22 @@ IsSimpleCycle(S, r) ==
             };
             get_found(&ir, &settings);
         }
+    }
+
+    #[test]
+    fn keys_an_expression_by_a_light_name_it_leaves_unread() {
+        // Evaluating V takes 90 calls no table keeps, in each of 1,515 states. It never reads p,
+        // which has five values, each found in a few steps.
+        let ir = lower(
+            "Light",
+            "---- MODULE Light ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nV == LET p == {j + 1 : j \\in {j \\in {1, 2, 3, 4} : j < (x + 5 * z) % 5}}\n     IN Cardinality({k \\in 1..3 : Long(30, k, k, k, k, k, k) > 2 \\/ (k > 5 /\\ k \\in p)})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 3 /\\ z' = (z + 1) % 101\nInv == V < 8\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        let settings = Settings {
+            test_evaluations: Some(2_000),
+            ..Settings::default()
+        };
+        get_found(&ir, &settings);
     }
 
     #[test]

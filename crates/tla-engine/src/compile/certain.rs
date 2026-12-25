@@ -64,7 +64,33 @@ const CHEAP_BUILTINS: [&str; 22] = [
     "%", "~", "/\\", "\\/", "=>", "Len", "Head",
 ];
 
+/// The operators that go through sets and sequences the state holds, or build such ones.
+const MODEST_BUILTINS: [&str; 19] = [
+    "\\in",
+    "\\notin",
+    "\\subseteq",
+    "\\cup",
+    "\\union",
+    "\\cap",
+    "\\intersect",
+    "\\",
+    "UNION",
+    "DOMAIN",
+    "Cardinality",
+    "IsFiniteSet",
+    "Tail",
+    "Append",
+    "\\o",
+    "SubSeq",
+    "SelectSeq",
+    "<=>",
+    "\\equiv",
+];
+
 const CHEAP_NODES: u32 = 24;
+const MODEST_NODES: u32 = 200;
+const MODEST_LOOPS: u32 = 2;
+const MODEST_INTERVAL: i32 = 64;
 const DEEPEST: u32 = 64;
 
 impl Compiler<'_> {
@@ -116,6 +142,131 @@ impl Compiler<'_> {
     /// searches and calls nothing.
     pub(super) fn is_cheap(&self, node: NodeId, context: &Context) -> bool {
         self.spend(node, context, &mut { CHEAP_NODES })
+    }
+
+    /// Whether evaluating an expression takes no more than going a few times through what the
+    /// state and the constants hold, in loops no more than two deep: it calls no recursion, and
+    /// builds and searches no set of subsets, of sequences or of functions, and no long interval.
+    pub(super) fn is_modest(&self, node: NodeId, context: &Context) -> bool {
+        self.spend_modestly(node, context, MODEST_LOOPS, &mut { MODEST_NODES })
+    }
+
+    fn spend_modestly(&self, node: NodeId, context: &Context, loops: u32, left: &mut u32) -> bool {
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        let kind = self.node(node).1;
+        let bounds: Vec<NodeId> = match kind {
+            NodeKind::Number(_) | NodeKind::String(_) => return true,
+            NodeKind::Identifier(name) if name.is_local => {
+                return match lookup(&context.scope, name.text).as_deref() {
+                    // One bound within the expression, whose value is counted where it is bound.
+                    None => true,
+                    Some(scope) => match &scope.binding {
+                        Binding::Slot(_) | Binding::Value { lazy: None, .. } => true,
+                        Binding::Argument(argument) => self.spend_modestly(
+                            argument.expression,
+                            &argument_context(argument),
+                            loops,
+                            left,
+                        ),
+                        _ => false,
+                    },
+                };
+            }
+            NodeKind::Identifier(name) => {
+                return match name.resolution {
+                    Resolution::Variable(_) | Resolution::Constant(_) => true,
+                    Resolution::Definition(index) => {
+                        self.spend_on_definition(index, &[], context, loops, left)
+                    }
+                    Resolution::Builtin(index) => {
+                        matches!(self.builtin_name(index), "TRUE" | "FALSE" | "BOOLEAN")
+                    }
+                    _ => false,
+                };
+            }
+            NodeKind::Apply { name, args } if !name.is_local => {
+                match name.resolution {
+                    Resolution::Definition(index) => {
+                        return self.spend_on_definition(index, args, context, loops, left);
+                    }
+                    Resolution::Builtin(index) => match self.builtin_name(index) {
+                        ".." => {
+                            return args.iter().all(|&arg| {
+                                matches!(self.node(arg).1, NodeKind::Number(number)
+                                    if number.abs() <= MODEST_INTERVAL)
+                            });
+                        }
+                        builtin
+                            if CHEAP_BUILTINS.contains(&builtin)
+                                || MODEST_BUILTINS.contains(&builtin) => {}
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+                Vec::new()
+            }
+            NodeKind::And(_)
+            | NodeKind::Or(_)
+            | NodeKind::If { .. }
+            | NodeKind::Case { .. }
+            | NodeKind::Tuple(_)
+            | NodeKind::Record(_)
+            | NodeKind::SetEnumeration(_)
+            | NodeKind::Prime(_)
+            | NodeKind::Label { .. }
+            | NodeKind::Except { .. }
+            | NodeKind::FieldAccess { .. }
+            | NodeKind::FunctionApplication { .. } => Vec::new(),
+            NodeKind::Forall { bounds, .. }
+            | NodeKind::Exists { bounds, .. }
+            | NodeKind::SetMap { bounds, .. }
+            | NodeKind::FunctionConstruction {
+                bounds,
+                is_recursive: false,
+                ..
+            } => bounds.iter().map(|bound| bound.set).collect(),
+            NodeKind::SetFilter { bound, .. } => vec![bound.set],
+            NodeKind::Choose { set: Some(set), .. } => vec![*set],
+            // SelectSeq's, which it applies to each element.
+            NodeKind::Lambda { .. } => Vec::new(),
+            _ => return false,
+        };
+        let deeper = bounds.len() as u32 + u32::from(matches!(kind, NodeKind::Lambda { .. }));
+        let Some(inner) = loops.checked_sub(deeper) else {
+            return false;
+        };
+        bounds
+            .iter()
+            .all(|&set| self.spend_modestly(set, context, loops, left))
+            && kind
+                .children()
+                .into_iter()
+                .filter(|child| !bounds.contains(child))
+                .all(|child| self.spend_modestly(child, context, inner, left))
+    }
+
+    fn spend_on_definition(
+        &self,
+        index: tla_ir::Index,
+        args: &[NodeId],
+        context: &Context,
+        loops: u32,
+        left: &mut u32,
+    ) -> bool {
+        let definition = self.definition(self.ir.definitions[index as usize]);
+        let DefinitionForm::Operator(params) = &definition.form else {
+            return false;
+        };
+        definition.flags & Definition::RECURSIVE == 0
+            && params.len() == args.len()
+            && params.iter().all(|param| param.arity == 0)
+            && args
+                .iter()
+                .all(|&arg| self.spend_modestly(arg, context, loops, left))
+            && self.spend_modestly(definition.body, &context.global(false), loops, left)
     }
 
     fn spend(&self, node: NodeId, context: &Context, left: &mut u32) -> bool {
