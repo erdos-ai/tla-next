@@ -386,6 +386,18 @@ pub fn find_unanswered_with_spill(
     tables: &[Option<&[u8]>],
     spill: Option<&SpillTo>,
 ) -> Option<Unanswered> {
+    if is_answered(formula, graph, tables) {
+        return None;
+    }
+    replay_unanswered(formula, graph, tables, spill)
+}
+
+fn replay_unanswered(
+    formula: &[Term],
+    graph: &Graph<'_>,
+    tables: &[Option<&[u8]>],
+    spill: Option<&SpillTo>,
+) -> Option<Unanswered> {
     let (mut checker, _) = build_checker(formula, &[], spill).ok()?;
     let answers = Tables { tables, graph };
     checker::find_unanswered(
@@ -395,6 +407,54 @@ pub fn find_unanswered_with_spill(
             answers: &answers,
         },
     )
+}
+
+/// Whether the tables answer every atom of the formula wherever the checker may ask it as it adds
+/// the states the search expanded: a state predicate on any state, an action on the steps of an
+/// expanded state unless its fairness's ENABLED is false there.
+fn is_answered(formula: &[Term], graph: &Graph<'_>, tables: &[Option<&[u8]>]) -> bool {
+    if graph.reals.is_some() || graph.diameters.is_some() || graph.edge_offsets.is_empty() {
+        return false;
+    }
+    let table = |atom: u32| tables.get(atom as usize).copied().flatten();
+    let is_known = |answers: Option<&[u8]>| {
+        answers.is_some_and(|answers| answers.iter().fold(true, |known, &a| known & (a <= 1)))
+    };
+    let expanded = graph.expanded();
+    let mut asked: Vec<Term> = Vec::new();
+    formula.iter().all(|&term| {
+        if asked.contains(&term) {
+            return true;
+        }
+        let is_term_answered = match term {
+            Term::State(atom) | Term::Enabled(atom) => {
+                let reached = match graph.levels {
+                    Some(levels) if levels.get(atom as usize) == Some(&true) => {
+                        graph.edge_offsets[expanded] as usize
+                    }
+                    _ => 0,
+                };
+                table(atom).is_some_and(|table| is_known(table.get(..graph.count() + reached)))
+            }
+            Term::Action { atom, enabled } => {
+                let enabled = enabled.and_then(table);
+                table(atom).is_some_and(|table| {
+                    (0..expanded).all(|state| {
+                        let steps = graph.edge_offsets[state] as usize
+                            ..graph.edge_offsets[state + 1] as usize;
+                        enabled.is_some_and(|enabled| enabled.get(state) == Some(&0))
+                            || is_known(table.get(steps))
+                                && table
+                                    .get(graph.edges.len() + state)
+                                    .is_some_and(|&answer| answer <= 1)
+                    })
+                })
+            }
+            _ => return true,
+        };
+        asked.push(term);
+        is_term_answered
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -761,4 +821,111 @@ pub fn check_with_spill(
         },
         size,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_the_replay_only_where_it_leaves_no_atom_unanswered() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let action = Term::Action {
+            atom: 2,
+            enabled: Some(1),
+        };
+        let fairness = [
+            Term::And(2),
+            Term::Always,
+            Term::Eventually,
+            Term::Or(2),
+            Term::Not,
+            Term::Enabled(1),
+            action,
+        ];
+        let properties: [&[Term]; 4] = [
+            // The negations of []<>P, P ~> Q, []P and [](P => <>ENABLED A).
+            &[Term::Not, Term::Always, Term::Eventually, Term::State(0)],
+            &[
+                Term::Eventually,
+                Term::And(2),
+                Term::State(0),
+                Term::Always,
+                Term::Not,
+                Term::State(3),
+            ],
+            &[Term::Not, Term::Always, Term::State(0)],
+            &[
+                Term::Eventually,
+                Term::And(2),
+                Term::State(0),
+                Term::Always,
+                Term::Not,
+                Term::Enabled(1),
+            ],
+        ];
+        let (mut skipped, mut skipped_with_unknown, mut unanswered) = (0, 0, 0);
+        for _ in 0..20_000 {
+            let count = 1 + random(4);
+            let expanded = random(count + 1);
+            let mut offsets = vec![0u32];
+            let mut edges = Vec::new();
+            for _ in 0..expanded {
+                edges.extend((0..random(3)).map(|_| random(count) as u32));
+                offsets.push(edges.len() as u32);
+            }
+            let parents: Vec<i32> = (0..count).map(|state| -i32::from(state == 0)).collect();
+            let fingerprints: Vec<u64> = (0..count).map(|_| random(1 << 20) as u64).collect();
+            let levels = [random(2) == 1, false, false, false];
+            let unknown_one_in = [2, 12, 1000][random(3)];
+            let mut table = |length: usize| -> Vec<u8> {
+                (0..length)
+                    .map(|_| match random(unknown_one_in) {
+                        0 => 2,
+                        _ => random(2) as u8,
+                    })
+                    .collect()
+            };
+            let p = table(count + if levels[0] { edges.len() } else { 0 });
+            let enabled = table(count);
+            let mut steps = table(edges.len() + count);
+            let q = table(count);
+            for state in (0..count).filter(|&state| enabled[state] == 0) {
+                steps[edges.len() + state] = 2;
+                if state < expanded {
+                    steps[offsets[state] as usize..offsets[state + 1] as usize].fill(2);
+                }
+            }
+            let tables = [
+                Some(&p[..]),
+                Some(&enabled[..]),
+                (random(20) != 0).then_some(&steps[..]),
+                Some(&q[..]),
+            ];
+            let graph = Graph {
+                parents: &parents,
+                edge_offsets: &offsets,
+                edges: &edges,
+                fingerprints: &fingerprints,
+                reals: None,
+                diameters: None,
+                levels: levels[0].then_some(&levels[..]),
+            };
+            let formula = [&fairness[..], properties[random(properties.len())]].concat();
+            let replayed = replay_unanswered(&formula, &graph, &tables, None);
+            unanswered += usize::from(replayed.is_some());
+            if is_answered(&formula, &graph, &tables) {
+                assert_eq!(replayed, None, "{formula:?} {tables:?}");
+                skipped += 1;
+                skipped_with_unknown += usize::from(steps.contains(&2));
+            }
+        }
+        assert!(skipped > 1000 && skipped_with_unknown > 1000 && unanswered > 1000);
+    }
 }
