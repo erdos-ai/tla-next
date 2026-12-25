@@ -2,8 +2,8 @@
 // a new one. The engine runs on the host's call stack, which is shallower than the addon's search
 // thread's, so a check that exhausts it declines.
 
-import { isStackOverflow, WebAssemblyStackError } from "../errors";
-import type { NativeAddon } from "./native";
+import { isStackOverflow, WebAssemblyStackError } from "../errors.js";
+import type { NativeAddon } from "./native.js";
 
 const UNDEFINED = 0;
 const NULL = 1;

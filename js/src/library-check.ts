@@ -1,7 +1,7 @@
-import { type CheckProgress, type CheckResult, fromNativeOutcome } from "./check-result";
-import { formatConfig, type ModelConfig } from "./config";
-import { checkAllSources, type NativeAddon, withReadyEngine } from "./engine/native";
-import { getCheckLog, getEngineVariables, reportEngine } from "./engine/settings";
+import { type CheckProgress, type CheckResult, fromNativeOutcome } from "./check-result.js";
+import { formatConfig, type ModelConfig } from "./config.js";
+import { checkAllSources, type NativeAddon, withReadyEngine } from "./engine/native.js";
+import { getCheckLog, getEngineVariables, reportEngine } from "./engine/settings.js";
 import {
   createSanyError,
   TlaConfigError,
@@ -9,7 +9,7 @@ import {
   TlaStackOverflowError,
   TlaUnsupportedError,
   WebAssemblyStackError,
-} from "./errors";
+} from "./errors.js";
 
 interface StateDump {
   path: string;

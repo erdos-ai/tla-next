@@ -1,4 +1,4 @@
-import { type NativeAddon, type NativeObligationError, withReadyEngine } from "../engine/native";
+import { type NativeAddon, type NativeObligationError, withReadyEngine } from "../engine/native.js";
 import {
   EngineInvariantError,
   TlapmBugError,
@@ -6,11 +6,11 @@ import {
   TlaProverError,
   TlaSyntaxError,
   TlaUnsupportedError,
-} from "../errors";
-import { isWorkerSupported } from "../worker";
-import { createDecidePool, type DecidePool } from "./decide-pool";
-import { decide, type Decision } from "./deciders";
-import type { TlapmResult } from "./tlapm/tlapm";
+} from "../errors.js";
+import { isWorkerSupported } from "../worker.js";
+import { createDecidePool, type DecidePool } from "./decide-pool.js";
+import { decide, type Decision } from "./deciders.js";
+import type { TlapmResult } from "./tlapm/tlapm.js";
 
 interface ObligationBase {
   id: number;
@@ -211,7 +211,7 @@ const proveWithTlapm = async (
       ...(tlapmResult ?? { status: "unsupported", reason: "tlapm reported no result" }),
     });
     const byId = new Map(result.obligations.map((obligation) => [obligation.id, obligation]));
-    const tlapm = await import("./tlapm/tlapm");
+    const tlapm = await import("./tlapm/tlapm.js");
     const reported = await tlapm.proveWithTlapm(
       name,
       new Map([[name, options.source], ...modules]),
