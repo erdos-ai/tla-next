@@ -298,14 +298,15 @@ impl UnusedVarsEliminator {
 
     fn apply_core(&mut self, m: &mut AstManager, expr: Expr) -> Result<Expr, SmtError> {
         let data = if m.kinds[expr as usize] == KIND_QUANTIFIER {
-            m.get_quantifier(expr)?.clone()
+            m.get_quantifier(expr)?
         } else {
             m.inc_ref(expr);
             return Ok(expr);
         };
         if m.is_ground(data.body) {
-            m.inc_ref(data.body);
-            return Ok(data.body);
+            let body = data.body;
+            m.inc_ref(body);
+            return Ok(body);
         }
         let mut used_sorts: Vec<Option<Sort>> = Vec::new();
         for term in std::iter::once(data.body).chain(data.annotations().iter().copied()) {
@@ -329,6 +330,7 @@ impl UnusedVarsEliminator {
             m.inc_ref(expr);
             return Ok(expr);
         }
+        let data = data.clone();
         let mut kept_sorts = Vec::new();
         let mut kept_names = Vec::new();
         for (index, sort) in data.sorts.iter().enumerate() {
