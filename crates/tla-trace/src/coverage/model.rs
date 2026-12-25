@@ -23,7 +23,7 @@ pub(crate) fn place(range: SourceRange) -> Place {
         range.end_column,
     )
 }
-pub(crate) const NO_CM: Cm = u32::MAX;
+pub(crate) const NO_CM: Cm = crate::value::CostTag::NONE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Relation {
