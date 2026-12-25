@@ -11,7 +11,9 @@ const GONE: Id = EMPTY - 1;
 
 const PROBATION: u64 = 1 << 13;
 const MINIMUM_HIT_RATE: f64 = 0.2;
-const UNKEYED_PROBATION: u64 = 1 << 10;
+const IDLE_LIMIT: u32 = 1 << 8;
+const IDLE_COST: u32 = 4;
+const REST: u32 = 15;
 pub const MAXIMUM_ENTRIES: usize = 1 << 22;
 const FULL_WINDOW: u64 = 1 << 16;
 const FULL_MINIMUM_HITS: u64 = FULL_WINDOW / 2;
@@ -89,7 +91,10 @@ pub struct MemoTable {
     can_cluster: bool,
     largest: Id,
     maximum: usize,
-    unkeyed: u64,
+    // How often its keys were lately computed for nothing, less `IDLE_COST` for each time they
+    // were for a lookup, and how many lookups are to go by without them.
+    idle: u32,
+    rest: u32,
     full_lookups: u64,
     full_hits: u64,
     // How many recursive calls nest below each entry of a table of three keys or more whose
@@ -153,7 +158,8 @@ impl MemoTable {
             can_cluster: width > 1,
             largest: 0,
             maximum: MAXIMUM_ENTRIES,
-            unkeyed: 0,
+            idle: 0,
+            rest: 0,
             full_lookups: 0,
             full_hits: 0,
             heights: HashMap::default(),
@@ -312,14 +318,27 @@ impl MemoTable {
         self.is_enabled
     }
 
-    /// Counts a lookup not made because a value can't be a key, after others may have been computed
-    /// for it, and turns the table off where most are such.
-    pub(crate) fn note_unkeyed(&mut self) {
-        self.unkeyed += 1;
-        if self.unkeyed >= UNKEYED_PROBATION
-            && self.lookups as f64 <= self.unkeyed as f64 * MINIMUM_HIT_RATE
-        {
-            self.turn_off();
+    /// Whether to do without the table this once, as its keys were mostly computed for nothing.
+    #[inline(always)]
+    pub(crate) fn is_resting(&mut self) -> bool {
+        let is_resting = self.rest > 0;
+        self.rest -= u32::from(is_resting);
+        is_resting
+    }
+
+    /// Notes that its keys were computed for nothing: one can't be a key, or the expression may
+    /// leave one unread. A table that this mostly happens to is tried only now and then.
+    pub(crate) fn note_idle(&mut self) {
+        self.idle = (self.idle + 1).min(IDLE_LIMIT);
+        if self.idle == IDLE_LIMIT {
+            self.rest = REST;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_keyed(&mut self) {
+        if self.idle != 0 {
+            self.idle = self.idle.min(IDLE_LIMIT / 2).saturating_sub(IDLE_COST);
         }
     }
 
@@ -935,22 +954,27 @@ mod tests {
     }
 
     #[test]
-    fn turns_off_a_table_that_most_lookups_have_no_key_for() {
+    fn rests_a_table_whose_keys_are_mostly_computed_for_nothing() {
         let mut table = MemoTable::new(2);
-        for _ in 1..UNKEYED_PROBATION {
-            table.note_unkeyed();
+        let mut tries = 0;
+        for _ in 0..10_000 {
+            if !table.is_resting() {
+                tries += 1;
+                table.note_idle();
+            }
         }
-        assert!(table.is_enabled());
-        table.note_unkeyed();
-        assert!(!table.is_enabled());
+        assert!(tries < 1_000, "{tries}");
 
-        let mut table = MemoTable::new(2);
-        for key in 0..UNKEYED_PROBATION as u32 {
-            assert_eq!(table.find(&[key, 1]).0, EMPTY);
-            table.note_unkeyed();
+        while table.is_resting() {}
+        table.note_keyed();
+        for step in 0..10_000 {
+            assert!(!table.is_resting());
+            if step % 4 == 0 {
+                table.note_keyed();
+            } else {
+                table.note_idle();
+            }
         }
-        table.note_unkeyed();
-        assert!(table.is_enabled());
     }
 
     #[test]

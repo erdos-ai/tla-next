@@ -1449,7 +1449,7 @@ impl<'p> Machine<'p> {
         inner: &Eval,
         plain: &Eval,
     ) -> Outcome<Id> {
-        if !self.tables[table].is_enabled() {
+        if !self.tables[table].is_enabled() || self.tables[table].is_resting() {
             return plain(self);
         }
         let mut read = [EMPTY; WIDTH];
@@ -1460,7 +1460,7 @@ impl<'p> Machine<'p> {
                 ThroughKey::Binding(index, is_computed) => {
                     match self.binding_key(index, is_computed) {
                         UNKEYED => {
-                            self.note_unkeyed(table, index);
+                            self.tables[table].note_idle();
                             return plain(self);
                         }
                         EMPTY => {
@@ -1475,10 +1475,17 @@ impl<'p> Machine<'p> {
         if unread != 0 {
             match self.read_in_order(table, keys, &mut read, unread) {
                 Some(0) => {}
-                Some(unread) => return self.evaluate_unread(table, keys, &mut read, unread, plain),
-                None => return plain(self),
+                Some(unread) => {
+                    self.tables[table].note_idle();
+                    return self.evaluate_unread(table, keys, &mut read, unread, plain);
+                }
+                None => {
+                    self.tables[table].note_idle();
+                    return plain(self);
+                }
             }
         }
+        self.tables[table].note_keyed();
         let (known, height) = self.tables[table].find(&read);
         if known != EMPTY && height == 0 {
             if self.program.is_epoch_checked && inner(self)? != known {
@@ -1487,14 +1494,6 @@ impl<'p> Machine<'p> {
             return Ok(known);
         }
         self.lookup_further(table, &read, known, height, inner)
-    }
-
-    // One only this thread's store holds so far may key the table later.
-    fn note_unkeyed(&mut self, table: usize, index: u32) {
-        let known = &self.bindings[index as usize];
-        if known.value == UNKEYED || known.height > 0 {
-            self.tables[table].note_unkeyed();
-        }
     }
 
     #[inline(always)]
@@ -1543,10 +1542,7 @@ impl<'p> Machine<'p> {
                 unreachable!("only a name bound once is left unread");
             };
             read[place] = match self.binding_key(index, true) {
-                UNKEYED => {
-                    self.note_unkeyed(table, index);
-                    return None;
-                }
+                UNKEYED => return None,
                 value => value,
             };
             unread &= !(1 << place);
