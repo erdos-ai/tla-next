@@ -68,7 +68,10 @@ export const fileReaders = {
       : undefined,
 } satisfies SourceReaders;
 
+// JavaScript takes an empty TZ for UTC and the JVM for unset, so the engine reads the system's zone
+// for it. Bun gives undefined for the empty variable.
 const getZoneRule = () => {
+  if ("TZ" in process.env && !process.env.TZ) return "";
   const offset = -new Date().getTimezoneOffset();
   const hours = Math.floor(Math.abs(offset) / 60);
   const minutes = String(Math.abs(offset) % 60).padStart(2, "0");

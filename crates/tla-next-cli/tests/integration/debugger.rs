@@ -21,8 +21,9 @@ impl Check {
         let directory =
             std::env::temp_dir().join(format!("tla-next-dap-{}-{test}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
-        for file in [module, config] {
-            fs::copy(fixtures.join(file), directory.join(file)).unwrap();
+        for file in fs::read_dir(fixtures).unwrap() {
+            let file = file.unwrap();
+            fs::copy(file.path(), directory.join(file.file_name())).unwrap();
         }
         let mut child = Command::new(env!("CARGO_BIN_EXE_tla-next"))
             .args(args)
@@ -290,6 +291,29 @@ fn assert_value(value: &Json, expected: &str) {
 
 fn position(frame: &Json) -> [i64; 3] {
     ["line", "column", "endColumn"].map(|k| frame.get(k).unwrap().as_i64().unwrap())
+}
+
+#[test]
+fn evaluates_in_modules_that_are_not_utf_8() {
+    let (mut check, mut client) = Check::start("Latin1.tla", "Latin1.cfg", &[]);
+    let response = client.breakpoints("Latin1.tla", vec![Json::object([("line", Json::int(9))])]);
+    let breakpoint = &response.get("breakpoints").unwrap().as_array()[0];
+    assert_eq!(breakpoint.get("verified"), Some(&Json::Bool(true)));
+    client.request("configurationDone", Json::object([]));
+    client.resume("continue");
+    let frame = &client.frames()[0];
+    for (expression, value) in [("S", "{1, 2}"), ("Limit + Two", "7")] {
+        let result = client.evaluate(frame, "watch", expression);
+        assert_eq!(result.get("result").and_then(Json::as_str), Some(value));
+    }
+    let scopes = client.scopes(frame);
+    assert_value(
+        named(&client.variables(named(&scopes, "Constants")), "Limit"),
+        "5",
+    );
+    client.breakpoints("Latin1.tla", Vec::new());
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "3 distinct states found");
 }
 
 #[test]
@@ -784,4 +808,75 @@ fn reverses_the_evaluation_of_an_invariant() {
     client.breakpoints("M.tla", Vec::new());
     client.request("disconnect", Json::object([]));
     check.finish(0, "3 distinct states found");
+}
+
+// Each of the 61 frames builds 16,384 sets for its argument, which don't pile up as they are shown.
+#[cfg(target_os = "linux")]
+#[test]
+fn shows_a_deep_stack_in_bounded_memory() {
+    let (check, mut client) = Check::start("Deep.tla", "Deep.cfg", &[]);
+    client.breakpoints("Deep.tla", vec![Json::object([("line", Json::int(7))])]);
+    client.resume("continue");
+    assert!(client.frames().len() > 61);
+    let status = fs::read_to_string(format!("/proc/{}/status", check.child.id())).unwrap();
+    let peak = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next())
+        .and_then(|kilobytes| kilobytes.parse::<u64>().ok())
+        .expect("the peak memory");
+    assert!(peak < 100_000, "{peak} kB");
+}
+
+// Building z' marks the value of y' as a function's after the frame of z' was entered with a
+// tuple.
+#[test]
+fn shows_a_frame_as_it_was_entered() {
+    for args in [
+        &[][..],
+        &["-simulate", "num=1", "-depth", "3", "-workers", "2"],
+    ] {
+        let (_check, mut client) = Check::start("Marks.tla", "Marks.cfg", args);
+        client.breakpoints("Marks.tla", vec![Json::object([("line", Json::int(5))])]);
+        client.resume("continue");
+        let frames = client.frames();
+        let entered = frames.iter().rfind(|frame| position(frame)[0] == 10);
+        let scopes = client.scopes(entered.expect("the frame of z'"));
+        let action = &client.variables(named(&scopes, "Action"))[0];
+        let variables = client.variables(action);
+        let y = named(&variables, "y'");
+        assert_value(y, "<<5000, 6000>>");
+        assert_eq!(
+            y.get("type").and_then(Json::as_str),
+            Some("TupleValue: a tuple"),
+            "{args:?}"
+        );
+    }
+    // a, a function until it is normalized, is the tuple q holds, and marks it so in the copy of
+    // the store that the frames share.
+    let (_check, mut client) = Check::start("Built.tla", "Built.cfg", &[]);
+    client.breakpoints("Built.tla", vec![Json::object([("line", Json::int(5))])]);
+    client.resume("continue");
+    let frames = client.frames();
+    let scopes = client.scopes(&frames[0]);
+    let action = &client.variables(named(&scopes, "Action"))[0];
+    let variables = client.variables(action);
+    let q = named(&variables, "q ");
+    assert_value(q, "<<5, 6>>");
+    assert_eq!(
+        q.get("type").and_then(Json::as_str),
+        Some("TupleValue: a tuple")
+    );
+    // TLCModelValue ranks the string of s, which no longer sorts among the texts of a, and
+    // ToString doesn't give a text the engine made for a.
+    for (spec, a) in [("Ranked", r#"{"zz", "p1"}"#), ("Made", r#"{"zz", "71"}"#)] {
+        let module = format!("{spec}.tla");
+        let (_check, mut client) = Check::start(&module, &format!("{spec}.cfg"), &[]);
+        client.breakpoints(&module, vec![Json::object([("line", Json::int(6))])]);
+        client.resume("continue");
+        let frames = client.frames();
+        let body = frames.iter().rfind(|frame| position(frame)[0] == 5);
+        let scopes = client.scopes(body.expect("the frame of G's body"));
+        let context = client.variables(named(&scopes, "Context"));
+        assert_value(named(&context, "a"), a);
+    }
 }

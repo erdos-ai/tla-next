@@ -4,7 +4,7 @@ use std::hash::BuildHasherDefault;
 use tla_ir::NodeId;
 use tla_values::store::{
     EMPTY_TUPLE, FALSE, KIND_INT, KIND_LAZY_FUNCTION, KIND_MODEL, KIND_SET, KIND_STRING,
-    KIND_TUPLE, Outcome, ShapeJoin, TRUE, is_function_kind,
+    KIND_TUPLE, MANY_KEYS, Outcome, ShapeJoin, TRUE, is_function_kind,
 };
 use tla_values::{Bail, Id, Store};
 
@@ -640,12 +640,15 @@ fn add_copies(store: &mut Store, left: Id, right: Id) -> Outcome<Id> {
 
 fn merge_bags(machine: &mut Machine<'_>, bags: &[(Vec<Id>, Vec<Id>)]) -> Outcome<Id> {
     let store = &mut machine.store;
+    let is_many = bags.iter().map(|(keys, _)| keys.len()).sum::<usize>() >= MANY_KEYS;
     let mut join = ShapeJoin::default();
-    for &key in bags.iter().flat_map(|(keys, _)| keys) {
-        store.join_shape(&mut join, key);
+    if is_many {
+        for &key in bags.iter().flat_map(|(keys, _)| keys) {
+            store.join_shape(&mut join, key);
+        }
     }
     // Keys that compare without failing are equal only where their ids are.
-    let is_comparable = join.is_comparable();
+    let is_comparable = is_many && join.is_comparable();
     let mut places: HashMap<Id, usize, BuildHasherDefault<IntegerHasher>> = HashMap::default();
     let mut keys: Vec<Id> = Vec::new();
     let mut counts: Vec<Id> = Vec::new();

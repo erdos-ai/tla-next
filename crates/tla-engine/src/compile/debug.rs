@@ -9,6 +9,13 @@ use std::sync::Arc;
 use tla_ir::{NodeId, NodeKind, PathStep, Resolution};
 use tla_values::store::{FALSE, TRUE};
 
+/// What reading a computed argument takes.
+#[derive(Default)]
+struct Inspection {
+    visited: HashSet<*const Scope>,
+    makes_text: bool,
+}
+
 impl Compiler<'_> {
     pub fn set_debugger(&mut self, observer: Arc<dyn Observer>) {
         self.options.is_memo_off = true;
@@ -80,7 +87,7 @@ impl Compiler<'_> {
                 let mut current = Rc::clone(argument);
                 let mut node = current.expression;
                 let mut context = argument_context(&current);
-                let mut visited = HashSet::new();
+                let mut inspection = Inspection::default();
                 loop {
                     match self.node(node).1 {
                         NodeKind::Number(n) => {
@@ -92,7 +99,7 @@ impl Compiler<'_> {
                         }
                         NodeKind::Identifier(name) if name.is_local => {
                             let scope = lookup(&context.scope, name.text)?;
-                            if !visited.insert(Rc::as_ptr(&scope)) {
+                            if !inspection.visited.insert(Rc::as_ptr(&scope)) {
                                 return None;
                             }
                             match &scope.binding {
@@ -124,18 +131,20 @@ impl Compiler<'_> {
                                     _ if self.inspectable_argument(
                                         node,
                                         &context,
-                                        &mut visited,
+                                        &mut inspection,
                                     ) =>
                                     {
-                                        return self.compiled_argument(&current, node, &context);
+                                        return self.compiled_argument(
+                                            &current, node, &context, inspection,
+                                        );
                                     }
                                     _ => return None,
                                 }
                             }
                             _ => return None,
                         },
-                        _ if self.inspectable_argument(node, &context, &mut visited) => {
-                            return self.compiled_argument(&current, node, &context);
+                        _ if self.inspectable_argument(node, &context, &mut inspection) => {
+                            return self.compiled_argument(&current, node, &context, inspection);
                         }
                         _ => return None,
                     }
@@ -156,22 +165,30 @@ impl Compiler<'_> {
         argument: &Argument,
         node: NodeId,
         context: &Context,
+        inspection: Inspection,
     ) -> Option<Read> {
+        // It alone ranks a string the store holds already, which sorts otherwise from then on.
+        let ranks_texts =
+            (self.ir.builtins.iter()).any(|builtin| self.text(builtin.name) == "TLCModelValue");
+        let computed = |eval| Read::Computed {
+            eval,
+            reads_texts: inspection.makes_text || ranks_texts,
+        };
         if let Some(compiled) = argument.compiled.borrow()[usize::from(context.is_primed)].as_ref()
         {
-            return Some(Read::Computed(compiled.eval.clone()));
+            return Some(computed(compiled.eval.clone()));
         }
         let debugger = self.program.debugger.take();
         let compiled = self.compile(node, context).ok();
         self.program.debugger = debugger;
-        compiled.map(|compiled| Read::Computed(compiled.eval))
+        compiled.map(|compiled| computed(compiled.eval))
     }
 
     fn inspectable_argument(
         &self,
         node: NodeId,
         context: &Context,
-        visited: &mut HashSet<*const Scope>,
+        inspection: &mut Inspection,
     ) -> bool {
         match self.node(node).1 {
             NodeKind::Number(_)
@@ -188,16 +205,16 @@ impl Compiler<'_> {
                     ),
                     Binding::Argument(argument) => {
                         let ptr = Rc::as_ptr(&scope);
-                        if !visited.insert(ptr) {
+                        if !inspection.visited.insert(ptr) {
                             return false;
                         }
                         let primed = context.is_primed || argument.context.is_primed;
                         let ok = self.inspectable_argument(
                             argument.expression,
                             &argument_context(argument).primed(primed),
-                            visited,
+                            inspection,
                         );
-                        visited.remove(&ptr);
+                        inspection.visited.remove(&ptr);
                         ok
                     }
                     Binding::Operator(_) | Binding::Recursive { .. } => false,
@@ -217,31 +234,31 @@ impl Compiler<'_> {
             | NodeKind::Product(items)
             | NodeKind::Bracket(items) => items
                 .iter()
-                .all(|&item| self.inspectable_argument(item, context, visited)),
+                .all(|&item| self.inspectable_argument(item, context, inspection)),
             NodeKind::Record(fields) | NodeKind::RecordSet(fields) => fields
                 .iter()
-                .all(|&(_, value)| self.inspectable_argument(value, context, visited)),
+                .all(|&(_, value)| self.inspectable_argument(value, context, inspection)),
             NodeKind::FunctionSet { domain, range } => {
-                self.inspectable_argument(*domain, context, visited)
-                    && self.inspectable_argument(*range, context, visited)
+                self.inspectable_argument(*domain, context, inspection)
+                    && self.inspectable_argument(*range, context, inspection)
             }
             NodeKind::FieldAccess { record, .. } => {
-                self.inspectable_argument(*record, context, visited)
+                self.inspectable_argument(*record, context, inspection)
             }
             NodeKind::FunctionApplication { function, args } => {
-                self.inspectable_argument(*function, context, visited)
+                self.inspectable_argument(*function, context, inspection)
                     && args
                         .iter()
-                        .all(|&arg| self.inspectable_argument(arg, context, visited))
+                        .all(|&arg| self.inspectable_argument(arg, context, inspection))
             }
             NodeKind::Except { function, updates } => {
-                self.inspectable_argument(*function, context, visited)
+                self.inspectable_argument(*function, context, inspection)
                     && updates.iter().all(|update| {
-                        self.inspectable_argument(update.value, context, visited)
+                        self.inspectable_argument(update.value, context, inspection)
                             && update.path.iter().all(|step| match step {
                                 PathStep::Field(_) => true,
                                 PathStep::Index(indices) => indices.iter().all(|&index| {
-                                    self.inspectable_argument(index, context, visited)
+                                    self.inspectable_argument(index, context, inspection)
                                 }),
                             })
                     })
@@ -251,25 +268,28 @@ impl Compiler<'_> {
                 consequent,
                 alternative,
             } => {
-                self.inspectable_argument(*condition, context, visited)
-                    && self.inspectable_argument(*consequent, context, visited)
-                    && self.inspectable_argument(*alternative, context, visited)
+                self.inspectable_argument(*condition, context, inspection)
+                    && self.inspectable_argument(*consequent, context, inspection)
+                    && self.inspectable_argument(*alternative, context, inspection)
             }
             NodeKind::Case { arms, other } => {
                 arms.iter().all(|&(guard, value)| {
-                    self.inspectable_argument(guard, context, visited)
-                        && self.inspectable_argument(value, context, visited)
-                }) && other.is_none_or(|value| self.inspectable_argument(value, context, visited))
+                    self.inspectable_argument(guard, context, inspection)
+                        && self.inspectable_argument(value, context, inspection)
+                }) && other
+                    .is_none_or(|value| self.inspectable_argument(value, context, inspection))
             }
             NodeKind::Prime(inner) => {
-                self.inspectable_argument(*inner, &context.primed(true), visited)
+                self.inspectable_argument(*inner, &context.primed(true), inspection)
             }
-            NodeKind::Unchanged(inner) => self.inspectable_argument(*inner, context, visited),
+            NodeKind::Unchanged(inner) => self.inspectable_argument(*inner, context, inspection),
             NodeKind::Apply { name, args } if !name.is_local => {
                 let Resolution::Builtin(index) = name.resolution else {
                     return false;
                 };
                 let builtin = self.text(self.ir.builtins[index as usize].name);
+                inspection.makes_text |=
+                    matches!(builtin, "ToString" | r"\o" | r"\circ" | "SubSeq" | "Tail");
                 matches!(
                     builtin,
                     "+" | "-"
@@ -322,7 +342,7 @@ impl Compiler<'_> {
                         | "ToString"
                 ) && args
                     .iter()
-                    .all(|&arg| self.inspectable_argument(arg, context, visited))
+                    .all(|&arg| self.inspectable_argument(arg, context, inspection))
             }
             _ => false,
         }

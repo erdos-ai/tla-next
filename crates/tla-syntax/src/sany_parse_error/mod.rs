@@ -6,17 +6,25 @@
 //! productions it was in, so the interpreter must fail at the same token, in the same
 //! productions, and must look as far ahead as JavaCC's jj_rescan_token does.
 
+/// The kind of a name written in the code, looked up once.
+macro_rules! kind {
+    ($name:literal) => {{
+        static KIND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *KIND.get_or_init(|| $crate::sany_parse_error::lexer::get_kind($name))
+    }};
+}
+
 mod grammar;
 mod lexer;
 
-use std::cell::RefCell;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::SANY_OPERATOR_SYNONYMS;
 use crate::TlcVersion;
 use crate::utf16::escape_lexeme;
-use lexer::{KIND_COUNT, Lexer, Token, get_kind};
+use lexer::{KIND_COUNT, Lexer, Token, get_kind_name};
 
 pub use lexer::get_sany_174_lexical_error;
 
@@ -62,7 +70,8 @@ enum Repeat {
 /// whether to take that expansion; elsewhere JavaCC checks only its semantic part.
 enum Unit {
     Tokens(KindSet),
-    Call(&'static str),
+    /// The index of a production.
+    Call(usize),
     Sequence(Vec<usize>),
     Choice(Vec<usize>),
     Repeat(Repeat, usize),
@@ -75,23 +84,37 @@ enum Unit {
 }
 
 struct Production {
+    name: &'static str,
     /// The name TLAplusParser.bpa pushes on the message stack, if the production calls it.
     message: Option<&'static str>,
-    body: usize,
+    /// None for a production called and never defined, which the grammar has none of.
+    body: Option<usize>,
     exit: Option<Exit>,
 }
 
-#[derive(Clone)]
 struct Analysis {
     first: KindSet,
     is_nullable: bool,
     has_semantic_start: bool,
 }
 
+/// How the generated code decides whether to take an expansion.
+enum Check {
+    /// The semantic lookahead alone, where no tokens are needed.
+    Semantic,
+    /// A jj_ntk switch, where one token decides: the tokens the expansion starts with.
+    Switch(KindSet),
+    /// A jj_2 call.
+    Scan { amount: i64, expansion: usize },
+}
+
 struct Grammar {
     units: Vec<Unit>,
-    productions: HashMap<&'static str, Production>,
-    analyses: RefCell<HashMap<usize, Analysis>>,
+    productions: Vec<Production>,
+    /// The production that a module is parsed as.
+    start: usize,
+    analyses: Vec<OnceCell<Analysis>>,
+    checks: Vec<OnceCell<(Check, Option<Predicate>)>>,
 }
 
 struct Node {
@@ -345,7 +368,7 @@ struct State {
     is_rescanning: bool,
     farthest_rescan: i64,
     calls: Vec<(usize, Vec<LookaheadCall>)>,
-    expecting: String,
+    expecting: &'static str,
     messages: Vec<(&'static str, usize)>,
     module_name: Option<String>,
     interned: Option<Vec<String>>,
@@ -380,8 +403,8 @@ impl State {
             Err(error) => {
                 self.lexical_error.get_or_insert(error);
                 Token {
-                    kind: get_kind("EOF"),
-                    image: String::new(),
+                    kind: kind!("EOF"),
+                    image: "".into(),
                     begin_line: 0,
                     begin_column: 0,
                     next: None,
@@ -413,7 +436,7 @@ impl State {
     fn is_next_kind(&mut self, names: &[&str]) -> bool {
         let next = self.get_token(1);
         let kind = self.kind(next);
-        names.iter().any(|name| get_kind(name) == kind)
+        names.contains(&get_kind_name(kind))
     }
 
     fn is_above_current(&mut self, column: Option<i64>) -> bool {
@@ -663,14 +686,17 @@ fn reduce_stack_of(state: &mut State, stack: &mut Vec<StackElement>) -> Option<S
 }
 
 impl Grammar {
-    fn get_production(&self, name: &str) -> &Production {
-        &self.productions[name]
+    fn get_body(&self, production: usize) -> usize {
+        self.productions[production]
+            .body
+            .expect("a production the grammar defines")
     }
 
-    fn analyze(&self, unit: usize) -> Analysis {
-        if let Some(cached) = self.analyses.borrow().get(&unit) {
-            return cached.clone();
-        }
+    fn analyze(&self, unit: usize) -> &Analysis {
+        self.analyses[unit].get_or_init(|| self.analyze_unit(unit))
+    }
+
+    fn analyze_unit(&self, unit: usize) -> Analysis {
         let mut analysis = Analysis {
             first: KindSet::default(),
             is_nullable: true,
@@ -687,7 +713,9 @@ impl Grammar {
                 analysis.first = kinds.clone();
                 analysis.is_nullable = false;
             }
-            Unit::Call(name) => analysis = self.analyze(self.get_production(name).body),
+            Unit::Call(production) => {
+                analysis.is_nullable = add(self.get_body(*production), &mut analysis);
+            }
             Unit::Lookahead { semantic, .. } => analysis.has_semantic_start = semantic.is_some(),
             Unit::Sequence(units) => {
                 analysis.has_semantic_start = units.first().is_some_and(|head| {
@@ -716,7 +744,6 @@ impl Grammar {
             }
             Unit::Action(_) => {}
         }
-        self.analyses.borrow_mut().insert(unit, analysis.clone());
         analysis
     }
 
@@ -759,12 +786,31 @@ impl Grammar {
         }
     }
 
+    /// The result of a scan of the unit where the next token alone decides it: the scan fails
+    /// there, or that token is the last it may read. The scan reads that token and does nothing
+    /// else, which this has then done.
+    fn scan_first(&self, state: &mut State, unit: usize) -> Option<Scan> {
+        let analysis = self.analyze(unit);
+        if analysis.is_nullable || analysis.has_semantic_start {
+            return None;
+        }
+        let next = state.get_next(state.scan_position);
+        let is_last = state.remaining == 1 && state.scan_position == state.last_position;
+        (is_last || !analysis.first.has(state.kind(next)))
+            .then(|| self.scan_token(state, &analysis.first))
+    }
+
+    fn scan_unit(&self, state: &mut State, unit: usize) -> Scan {
+        self.scan_first(state, unit)
+            .unwrap_or_else(|| self.scan(state, unit))
+    }
+
     /// The jj_3 routines, which match an expansion without running its actions. A loop or option
     /// skips its body's lookahead, but a choice checks the semantic part of each alternative's.
     fn scan(&self, state: &mut State, unit: usize) -> Scan {
         match &self.units[unit] {
             Unit::Tokens(kinds) => self.scan_token(state, kinds),
-            Unit::Call(name) => self.scan(state, self.get_production(name).body),
+            Unit::Call(production) => self.scan_unit(state, self.get_body(*production)),
             Unit::Action(_) => Scan::Matched,
             Unit::Lookahead { semantic, .. } => match semantic {
                 Some(semantic) if !self.evaluate_semantic(state, semantic) => Scan::Failed,
@@ -785,16 +831,24 @@ impl Grammar {
             Unit::Choice(alternatives) => {
                 let start = state.scan_position;
                 for alternative in alternatives {
+                    match self.scan_first(state, *alternative) {
+                        Some(Scan::Failed) => {
+                            state.scan_position = start;
+                            continue;
+                        }
+                        Some(result) => return result,
+                        None => {}
+                    }
                     let head_semantic = match &self.units[*alternative] {
                         Unit::Sequence(units) => {
                             units.first().and_then(|head| match &self.units[*head] {
-                                Unit::Lookahead { semantic, .. } => semantic.clone(),
+                                Unit::Lookahead { semantic, .. } => semantic.as_ref(),
                                 _ => None,
                             })
                         }
                         _ => None,
                     };
-                    let is_passed = match &head_semantic {
+                    let is_passed = match head_semantic {
                         None => true,
                         Some(semantic) => self.evaluate_semantic(state, semantic),
                     };
@@ -812,7 +866,7 @@ impl Grammar {
             }
             Unit::Repeat(repeat, body) => {
                 let start = state.scan_position;
-                let first = self.scan(state, *body);
+                let first = self.scan_unit(state, *body);
                 if first == Scan::Failed {
                     state.scan_position = start;
                     return if *repeat == Repeat::OneOrMore {
@@ -826,7 +880,7 @@ impl Grammar {
                 }
                 loop {
                     let iteration_start = state.scan_position;
-                    let result = self.scan(state, *body);
+                    let result = self.scan_unit(state, *body);
                     if result == Scan::Done {
                         return result;
                     }
@@ -845,7 +899,7 @@ impl Grammar {
         state.remaining = amount;
         state.scan_position = state.token;
         state.last_position = state.token;
-        let is_matched = self.scan(state, expansion) != Scan::Failed;
+        let is_matched = self.scan_unit(state, expansion) != Scan::Failed;
         let call = LookaheadCall {
             generation: state.generation + amount - state.remaining,
             first: state.token,
@@ -870,43 +924,49 @@ impl Grammar {
         is_matched
     }
 
+    /// The check that ParseEngine.buildLookaheadChecker builds for an expansion.
+    fn create_check(&self, alternative: usize) -> (Check, Option<Predicate>) {
+        let head = match &self.units[alternative] {
+            Unit::Sequence(units) => units.first().map(|head| &self.units[*head]),
+            _ => None,
+        };
+        let (amount, expansion, semantic) = match head {
+            Some(Unit::Lookahead {
+                amount,
+                expansion,
+                semantic,
+            }) => (*amount, expansion.unwrap_or(alternative), semantic.clone()),
+            _ => (1, alternative, None),
+        };
+        let analysis = self.analyze(expansion);
+        let check = if amount == 0 || analysis.is_nullable {
+            Check::Semantic
+        } else if amount == 1 && semantic.is_none() && !analysis.has_semantic_start {
+            Check::Switch(analysis.first.clone())
+        } else {
+            Check::Scan { amount, expansion }
+        };
+        (check, semantic)
+    }
+
     /// The index of the alternative that the generated code's lookahead checks choose, or none.
-    /// As ParseEngine.buildLookaheadChecker builds them, a check is the semantic lookahead alone
-    /// where no tokens are needed, a jj_ntk switch where one token decides, and a jj_2 call
-    /// otherwise.
     fn decide(&self, state: &mut State, alternatives: &[usize]) -> Option<usize> {
-        alternatives.iter().position(|alternative| {
-            let explicit = match &self.units[*alternative] {
-                Unit::Sequence(units) => units.first().and_then(|head| match &self.units[*head] {
-                    Unit::Lookahead {
-                        amount,
-                        expansion,
-                        semantic,
-                    } => Some((*amount, *expansion, semantic.clone())),
-                    _ => None,
-                }),
-                _ => None,
-            };
-            let (amount, expansion, semantic) = match explicit {
-                Some((amount, expansion, semantic)) => {
-                    (amount, expansion.unwrap_or(*alternative), semantic)
+        alternatives.iter().position(|&alternative| {
+            let (check, semantic) =
+                self.checks[alternative].get_or_init(|| self.create_check(alternative));
+            let is_scanned = match check {
+                Check::Semantic => true,
+                Check::Switch(first) => {
+                    let next = state.get_token(1);
+                    if first.has(state.kind(next)) {
+                        return true;
+                    }
+                    state.failed_switch_generation = state.generation;
+                    return false;
                 }
-                None => (1, *alternative, None),
+                Check::Scan { amount, expansion } => self.scan_ahead(state, *amount, *expansion),
             };
-            let analysis = self.analyze(expansion);
-            if amount == 0 || analysis.is_nullable {
-                return semantic.is_none_or(|semantic| semantic(state));
-            }
-            if amount == 1 && semantic.is_none() && !analysis.has_semantic_start {
-                let next = state.get_token(1);
-                if analysis.first.has(state.kind(next)) {
-                    return true;
-                }
-                state.failed_switch_generation = state.generation;
-                return false;
-            }
-            self.scan_ahead(state, amount, expansion)
-                && semantic.is_none_or(|semantic| semantic(state))
+            is_scanned && semantic.as_ref().is_none_or(|semantic| semantic(state))
         })
     }
 
@@ -934,11 +994,11 @@ impl Grammar {
         let next = state.get_next(state.token);
         let mut token = next;
         for index in 0..length {
-            if state.kind(token) == get_kind("EOF") {
+            if state.kind(token) == kind!("EOF") {
                 images.push("<EOF>".to_owned());
                 break;
             }
-            images.push(state.tokens[token].image.clone());
+            images.push(state.tokens[token].image.to_string());
             // SANY's message follows the tokens the parser has read, without reading another.
             if index < length - 1 {
                 token = state.get_next(token);
@@ -988,9 +1048,9 @@ impl Grammar {
         }
         state.token = next;
         if let Some(interned) = &mut state.interned
-            && state.tokens[next].kind != get_kind("DEFBREAK")
+            && state.tokens[next].kind != kind!("DEFBREAK")
         {
-            interned.push(state.tokens[next].image.clone());
+            interned.push(state.tokens[next].image.to_string());
         }
         state.generation += 1;
         if let Some(frame) = state.frames.last_mut() {
@@ -1004,21 +1064,21 @@ impl Grammar {
         true
     }
 
-    fn parse_production(&self, state: &mut State, name: &'static str) -> bool {
-        let production = self.get_production(name);
+    fn parse_production(&self, state: &mut State, index: usize) -> bool {
+        let production = &self.productions[index];
         if let Some(message) = production.message {
             let token = state.get_token(1);
             state.messages.push((message, token));
-            state.expecting.clear();
+            state.expecting = "";
         }
         state.frames.push(Frame::default());
-        if !self.parse(state, production.body) {
+        if !self.parse(state, self.get_body(index)) {
             return false;
         }
         let mut frame = state.frames.pop().unwrap_or_default();
         if production.message.is_some() {
             state.messages.pop();
-            state.expecting.clear();
+            state.expecting = "";
         }
         if let Some(exit) = &production.exit
             && let Some(message) = exit(&mut frame, state)
@@ -1028,7 +1088,7 @@ impl Grammar {
         let node = match frame.node {
             Some(node) => Some(node),
             None if frame.heirs.is_empty() => None,
-            None => Some(create_node(name, frame.heirs)),
+            None => Some(create_node(production.name, frame.heirs)),
         };
         if let (Some(node), Some(parent)) = (node, state.frames.last_mut()) {
             parent.heirs.push(node);
@@ -1039,7 +1099,7 @@ impl Grammar {
     fn parse(&self, state: &mut State, unit: usize) -> bool {
         match &self.units[unit] {
             Unit::Tokens(kinds) => self.consume(state, kinds),
-            Unit::Call(name) => self.parse_production(state, name),
+            Unit::Call(production) => self.parse_production(state, *production),
             Unit::Action(run) => match run(state) {
                 None => true,
                 Some(message) => self.fail(state, Some(message)),
@@ -1075,6 +1135,8 @@ impl Grammar {
 }
 
 thread_local! {
+    /// The grammar and the operators, which no parse changes.
+    static TABLES: OnceCell<(Rc<Grammar>, Rc<Operators>)> = const { OnceCell::new() };
     static PARSE_ERRORS: std::cell::RefCell<Vec<(TlcVersion, String, Option<String>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1116,10 +1178,18 @@ fn parse_recording(
     version: TlcVersion,
     interned: Option<Vec<String>>,
 ) -> (Option<String>, Option<Vec<String>>) {
-    let grammar = grammar::create_grammar();
+    let (grammar, operators) = TABLES.with(|tables| {
+        let (grammar, operators) = tables.get_or_init(|| {
+            (
+                Rc::new(grammar::create_grammar()),
+                Rc::new(create_operators()),
+            )
+        });
+        (grammar.clone(), operators.clone())
+    });
     let start = Token {
-        kind: get_kind("EOF"),
-        image: String::new(),
+        kind: kind!("EOF"),
+        image: "".into(),
         begin_line: 0,
         begin_column: 0,
         next: None,
@@ -1129,7 +1199,7 @@ fn parse_recording(
         lexer: Lexer::new(source),
         lexical_error: None,
         parse_errors: Vec::new(),
-        operators: Rc::new(create_operators()),
+        operators,
         is_174: version == TlcVersion::V1_7_4,
         token: 0,
         generation: 0,
@@ -1141,7 +1211,7 @@ fn parse_recording(
         is_rescanning: false,
         farthest_rescan: 0,
         calls: Vec::new(),
-        expecting: "nothing".to_owned(),
+        expecting: "nothing",
         messages: Vec::new(),
         module_name: None,
         interned,
@@ -1155,7 +1225,7 @@ fn parse_recording(
         is_fairness_parenthesized: Vec::new(),
         report: None,
     };
-    let is_parsed = grammar.parse_production(&mut state, "CompilationUnit");
+    let is_parsed = grammar.parse_production(&mut state, grammar.start);
     if let Some(error) = state.lexical_error {
         state.parse_errors.push(error);
         return (Some(state.parse_errors.join("\n")), state.interned);
@@ -1169,4 +1239,37 @@ fn parse_recording(
         (!state.parse_errors.is_empty()).then(|| state.parse_errors.join("\n")),
         state.interned,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_grammar_defines_every_production_it_calls() {
+        let undefined: Vec<&str> = grammar::create_grammar()
+            .productions
+            .iter()
+            .filter(|production| production.body.is_none())
+            .map(|production| production.name)
+            .collect();
+        assert_eq!(undefined, Vec::<&str>::new());
+    }
+
+    /// Where an earlier alternative could be empty, a scan would take it and never try the later
+    /// ones, and the first token would not settle the scan as scan_first has it do.
+    #[test]
+    fn only_the_last_alternative_of_a_choice_may_be_empty() {
+        let grammar = grammar::create_grammar();
+        for unit in &grammar.units {
+            if let Unit::Choice(alternatives) = unit {
+                let (_, earlier) = alternatives.split_last().expect("an alternative");
+                assert!(
+                    earlier
+                        .iter()
+                        .all(|alternative| !grammar.analyze(*alternative).is_nullable)
+                );
+            }
+        }
+    }
 }
