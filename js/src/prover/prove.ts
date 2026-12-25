@@ -90,8 +90,7 @@ const getAnswer = (decision: Promise<Decision>) =>
 
 const proveNatively = async (options: ProveOptions, name: string): Promise<ProveResult> => {
   const workerCount = options.workers ?? 1;
-  const pool =
-    workerCount > 1 && isWorkerSupported() ? await createDecidePool(workerCount) : undefined;
+  const pool = workerCount > 1 && isWorkerSupported() ? createDecidePool(workerCount) : undefined;
   const decideText: DecidePool["decide"] =
     pool?.decide ??
     ((prover, text, decideOptions) =>
