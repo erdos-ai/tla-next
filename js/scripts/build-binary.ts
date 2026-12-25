@@ -48,8 +48,7 @@ const result = await Bun.build({
   ),
   compile: {
     outfile,
-    // Bun 1.4.4 doesn't know aot yet; its canary does.
-    ...(isAheadOfTime ? ({ aot: true } as object) : {}),
+    ...(isAheadOfTime ? { aot: true } : {}),
     assets: engine === undefined ? [] : [engine.to],
     autoloadDotenv: false,
     autoloadBunfig: false,
