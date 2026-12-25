@@ -4885,7 +4885,7 @@ impl Compiler<'_> {
                         cached.with_eval(eval(move |machine| {
                             let value = element(machine)?;
                             let function = function(machine)?;
-                            match machine.store.find_in_domain(function, value) {
+                            match machine.store.search_domain(function, value) {
                                 Some(found) => Ok(bool_id(found == is_in)),
                                 None => through_table(machine),
                             }
@@ -5256,6 +5256,9 @@ impl Compiler<'_> {
                         }
                         if !is_function_kind(machine.store.kind_of(function)) {
                             return Err(Bail("DOMAIN of a non-function"));
+                        }
+                        if let Some(found) = machine.store.search_domain(function, element) {
+                            return Ok(found);
                         }
                         let domain = machine.store.domain_of(function);
                         machine.store.is_member(element, domain)

@@ -1083,6 +1083,20 @@ fn tells_a_key_of_a_function_as_membership_in_its_domain_does() {
     let long: Vec<Id> = (1..=40).map(|key| store.int(key).unwrap()).collect();
     let sparse = ints(&mut store, &[1, 3, 7, 20]);
     let many: Vec<Id> = (0..20).map(|key| store.int(3 * key).unwrap()).collect();
+    let pairs: Vec<Id> = (0..40)
+        .map(|index| {
+            let key = [long[index / 8], long[index % 8]];
+            store.tuple_of(&key)
+        })
+        .collect();
+    let mixed: Vec<Id> = models.iter().chain(&many).copied().collect();
+    let unlike = store.tuple_of(&[texts[0], numbers[2]]);
+    let sets = [
+        store.set_of_sorted(&long[..2]),
+        store.set_of_sorted(&texts[..1]),
+    ];
+    keys.extend([pairs[0], pairs[17], pairs[39], unlike, many[7], many[19]]);
+    keys.extend(sets);
     let values = |count: usize| vec![TRUE; count];
     let mut functions = vec![
         EMPTY_TUPLE,
@@ -1100,13 +1114,19 @@ fn tells_a_key_of_a_function_as_membership_in_its_domain_does() {
         &[TRUE, FALSE][..],
         &[pair][..],
         &[numbers[2], texts[0]][..],
+        &pairs[..5],
+        &pairs[..],
+        &mixed[..],
     ] {
         if let Ok(function) = store.function_of(domain, &values(domain.len())) {
             functions.push(function);
         }
     }
     functions.push(store.function_of(&numbers[1..3], &[any, TRUE]).unwrap());
-    let mut told = 0;
+    let mut uneven = values(pairs.len());
+    uneven[3] = numbers[3];
+    functions.push(store.function_of(&pairs, &uneven).unwrap());
+    let (mut told, mut searched) = (0, 0);
     for &function in &functions {
         for &key in &keys {
             let domain = store.domain_of(function);
@@ -1115,9 +1135,19 @@ fn tells_a_key_of_a_function_as_membership_in_its_domain_does() {
                 assert_eq!(member.ok(), Some(found), "{function} {key}");
                 told += 1;
             }
+            if let Some(found) = store.search_domain(function, key) {
+                assert_eq!(member.ok(), Some(found), "{function} {key}");
+                searched += 1;
+            }
         }
     }
     assert!(told >= 60, "{told}");
+    assert!(searched >= told + 40, "{told} {searched}");
+    let table = store.function_of(&pairs, &values(pairs.len())).unwrap();
+    assert_eq!(store.find_in_domain(table, pairs[17]), None);
+    assert_eq!(store.search_domain(table, pairs[17]), Some(true));
+    assert_eq!(store.search_domain(table, pair), Some(true));
+    assert_eq!(store.search_domain(table, unlike), None);
     let record = store.function_of(&texts[..2], &values(2)).unwrap();
     assert_eq!(store.find_in_domain(record, texts[0]), Some(true));
     assert_eq!(store.find_in_domain(record, texts[2]), Some(false));
