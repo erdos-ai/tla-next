@@ -6,7 +6,7 @@
 //! call for call, so a run with the same seed takes the same traces.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use crate::debug::GenerationStep;
@@ -833,17 +833,14 @@ impl Run<'_, '_> {
         states: &[Vec<Id>],
         seeds: &[i64],
     ) -> Outcome<()> {
-        let base = Arc::new(std::mem::replace(&mut machine.store, Store::new()));
-        let forks: Option<Vec<Machine<'_>>> = seeds
-            .iter()
-            .map(|_| machine.fork(Store::overlay(base.clone())))
-            .collect();
-        let Some(forks) = forks else {
-            machine.store = Arc::try_unwrap(base).unwrap_or_else(|_| unreachable!());
+        if machine.keeps_lazy_functions() {
             return Err(Bail(
                 "unsupported: a simulation on several workers after the startup kept a function lazy",
             ));
-        };
+        }
+        let base = Arc::new(std::mem::replace(&mut machine.store, Store::new()));
+        // Each thread makes its own machine, so that no two threads write to one cache line.
+        let origin = Mutex::new(&mut *machine);
         let tally = Tally {
             traces: AtomicU64::new(0),
             lengths: AtomicI64::new(0),
@@ -856,11 +853,11 @@ impl Run<'_, '_> {
         let (writer, release_limits) = (self.trace_writer, self.release_limits);
         let finished = std::thread::scope(|scope| {
             let (sender, receiver) = mpsc::channel();
-            let threads: Vec<_> = forks
-                .into_iter()
-                .zip(seeds)
+            let threads: Vec<_> = seeds
+                .iter()
                 .enumerate()
-                .map(|(worker, (mut fork, &seed))| {
+                .map(|(worker, &seed)| {
+                    let (base, origin) = (base.clone(), &origin);
                     let (sender, tally, traits) = (sender.clone(), &tally, traits.clone());
                     let journal = tla_values::written::current();
                     std::thread::Builder::new()
@@ -868,6 +865,10 @@ impl Run<'_, '_> {
                         .spawn_scoped(scope, move || {
                             let _entered =
                                 journal.as_ref().map(tla_values::written::Journal::enter);
+                            let mut fork = origin
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .fork(Store::overlay(base));
                             if worker != 0 {
                                 fork.disable_debugger();
                             }

@@ -7057,13 +7057,14 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         } else {
             if !search.walk_initial(&mut machine, &context, is_init_shared)? {
                 if workers.is_empty() {
-                    pool = Some(Pool::new(thread_count, NESTING_STACK_BYTES));
+                    let pool = pool.insert(Pool::new(thread_count, NESTING_STACK_BYTES));
                     machine.limit_memo(memo_entries / thread_count);
                     workers = init::new_workers(
+                        pool,
                         &program,
                         &machine,
                         search.canonicalizer.as_ref(),
-                        (thread_count, memo_entries),
+                        memo_entries,
                     );
                 }
                 let pool = pool.as_ref().expect("the threads of the initial states");
@@ -7763,13 +7764,15 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     debug_assert!(online.is_none() && search.held.is_none());
                     threads_used = threads_used.max(threads);
                     if remote.is_none() && workers.is_empty() {
-                        pool.get_or_insert_with(|| Pool::new(thread_count, NESTING_STACK_BYTES));
+                        let pool = pool
+                            .get_or_insert_with(|| Pool::new(thread_count, NESTING_STACK_BYTES));
                         machine.limit_memo(memo_entries / thread_count);
                         workers = init::new_workers(
+                            pool,
                             &program,
                             &machine,
                             search.canonicalizer.as_ref(),
-                            (thread_count, memo_entries),
+                            memo_entries,
                         );
                     }
                     // Keep exact parents on narrow local levels even if the timing heuristic

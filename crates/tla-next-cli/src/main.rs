@@ -1,8 +1,12 @@
+mod allocator;
 mod pages;
 
 use tla_next_check::{Outcome, Output, RUN_STACK_BYTES, SystemHost, stream};
 
 use std::io::Write as _;
+
+#[global_allocator]
+static ALLOCATOR: allocator::Allocator = allocator::Allocator;
 
 fn main() {
     let args: Vec<String> = std::env::args_os()
