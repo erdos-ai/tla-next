@@ -377,7 +377,7 @@ fn get_parsed_texts(tokens: &[Token]) -> Vec<String> {
             &*token.text == "MODULE" && index > 0 && tokens[index - 1].kind == TokenKind::Separator;
         if !is_header {
             texts.push(if token.kind == TokenKind::String {
-                escape_string(&token.text)
+                escape_string(&token.value())
             } else {
                 token.text.to_string()
             });
@@ -900,7 +900,7 @@ impl<'a> TlcOrder<'a> {
         let parsed = self.get_parsed(name.map(|name| &**name))?;
         for token in parsed.tokens() {
             if token.kind == TokenKind::String {
-                intern(&token.text);
+                intern(&token.value());
             }
         }
         Ok(())

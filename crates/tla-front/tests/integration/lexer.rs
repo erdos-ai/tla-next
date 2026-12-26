@@ -12,7 +12,7 @@ fn describe(source: &str) -> Vec<String> {
             format!(
                 "{} {} {}:{}-{}{}",
                 token.kind.name(),
-                token.text,
+                token.value(),
                 token.line,
                 token.column,
                 token.end_column,
@@ -110,5 +110,23 @@ fn reports_errors_where_typescript_does() {
             .last()
             .map(|token| token.kind),
         Some(TokenKind::End)
+    );
+}
+
+#[test]
+fn keeps_the_quotes_of_a_string_in_its_text() {
+    let tokens =
+        tokenize("---- MODULE M ----\nx == <<\"<<\", \"a\\n\\\"\\\\é\t\">>").expect("tokens");
+    let strings: Vec<_> = tokens
+        .iter()
+        .filter(|token| token.kind == TokenKind::String)
+        .map(|token| (token.text.to_string(), token.value().to_string()))
+        .collect();
+    assert_eq!(
+        strings,
+        [
+            ("\"<<\"".to_owned(), "<<".to_owned()),
+            ("\"a\\n\\\"\\\\é\t\"".to_owned(), "a\n\"\\é\t".to_owned()),
+        ]
     );
 }

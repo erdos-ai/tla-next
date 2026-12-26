@@ -685,6 +685,9 @@ fn the_parser_rejects_the_forms_that_sany_looks_ahead_in_another_way() {
         "a!\":\"",
         "a!\"@\"",
         "/\\ a\n     \"/\\\\\" b",
+        "1\ny \"^+\" == 1",
+        "1\ny \"'\" == 1",
+        "1\n\"THEOREM\" TRUE",
     ];
     for text in rejected {
         let source = format!("---- MODULE M ----\nx == {text}\n====\n");
@@ -703,7 +706,7 @@ fn the_parser_rejects_the_forms_that_sany_looks_ahead_in_another_way() {
     assert!(parse_sany_module(source, None, TlcVersion::Master).is_err());
 
     let tokens: Vec<&str> = "<< << >> >> >>_v { { } } \\in \\in : , , a b S 1 [1] [b]_c f[ ] ' \
-        \\cup = /\\ \\o ( ) @ TRUE \"<<\" a.b \\A|c|\\in|S|: ~ |-> | [] [] ! . -|- PROVED ASSUMED \"/\\\\\""
+        \\cup = /\\ \\o ( ) @ TRUE \"<<\" \"(\" \":\" \"]_\" \"==\" \"LET\" \"THEOREM\" a.b \\A|c|\\in|S|: ~ |-> | [] [] ! . -|- PROVED ASSUMED \"/\\\\\""
         .split_ascii_whitespace()
         .collect();
     let starts = [
