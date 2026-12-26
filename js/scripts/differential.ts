@@ -12,7 +12,6 @@ import {
   linkLibraryModules,
   writeResults,
 } from "./corpora";
-import { ENGINE_LABEL, getEngineEnvironment, getEngineLine } from "./engine-runs";
 import { getLineDiff } from "./line-diff";
 import { getTranscript } from "./normalize-output";
 import type { ExpectedResult } from "./record-tlc";
@@ -29,7 +28,6 @@ import {
 interface Output {
   transcript: string;
   isAborted: boolean;
-  engineLine: string | undefined;
   stdout: string;
   stderr: string;
 }
@@ -281,7 +279,6 @@ const runChecker = async (
   return {
     transcript: getTranscript(result.status, result.stdout, result.stderr, files),
     isAborted: result.isAborted,
-    engineLine: getEngineLine(result.stderr),
     stdout: result.stdout,
     stderr: result.stderr,
   };
@@ -318,6 +315,8 @@ const foundIds = new Set(models.map((model) => model.id));
 const absent = expectedResults
   .filter((expected) => isSelected(expected) && !foundIds.has(expected.id))
   .map((expected) => expected.id);
+
+const ENGINE_LABEL = "rust";
 
 const comparisons: Comparison[] = [];
 const nativeSummary: { text?: string } = {};
@@ -386,7 +385,7 @@ const work = async (queue: { model: CorpusModel; mode: OutputMode }[], total: nu
       continue;
     }
     const modelComparisons: Comparison[] = [];
-    const engine = await runCli(model, mode, getEngineEnvironment());
+    const engine = await runCli(model, mode, process.env);
     const outputs: Record<string, Output> = { [ENGINE_LABEL]: engine };
     if (tlc) {
       modelComparisons.push(compare(model.id, mode, `tlc/${ENGINE_LABEL}`, tlc, engine.transcript));

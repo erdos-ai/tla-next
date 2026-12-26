@@ -1,5 +1,4 @@
-//! What SANY prints for a small spec. `scripts/front-differential.ts sany-text` holds the Rust text
-//! to the TypeScript one on every corpus spec.
+//! What SANY prints for a small spec.
 
 use std::collections::BTreeMap;
 use std::path::Path;

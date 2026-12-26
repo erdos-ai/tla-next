@@ -1,5 +1,4 @@
-//! TLC's orders on a small spec. `scripts/front-differential.ts order` holds the Rust orders to the
-//! TypeScript ones on every corpus model.
+//! TLC's orders on a small spec.
 
 use tla_front::TlcVersion;
 use tla_front::order::TlcOrder;

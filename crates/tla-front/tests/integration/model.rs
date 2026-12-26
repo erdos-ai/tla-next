@@ -1,5 +1,4 @@
 //! The checks `createSearch` makes of a model's configuration before `lower_model` lowers it.
-//! `scripts/front-differential.ts model-full` holds the model to `check.ts` on every corpus model.
 
 use tla_front::errors::FrontError;
 use tla_front::model::{ModelOptions, lower_model};
