@@ -87,6 +87,16 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
+    // The value the walk's target gives a variable, where the walk may pass over any other.
+    fn target_of(&self, variable: usize) -> Option<&Value> {
+        self.target.as_ref()?[variable].as_ref()
+    }
+
+    fn is_off_target(&self, variable: usize, value: &Value) -> bool {
+        self.target_of(variable)
+            .is_some_and(|target| !is_same(target, value))
+    }
+
     fn assign(
         &mut self,
         variable: u32,
@@ -95,9 +105,7 @@ impl<'ir> Evaluator<'ir> {
         then: &mut Visit<'_, 'ir>,
     ) -> Evaluated<bool> {
         let index = variable as usize;
-        if let Some(target) = &self.target
-            && !is_same(&target[index], &value)
-        {
+        if self.is_off_target(index, &value) {
             return Ok(true);
         }
         if let Some(known) = &self.targets(is_init)[index] {
@@ -905,7 +913,10 @@ impl<'ir> Evaluator<'ir> {
                                     },
                                 );
                             }
-                            let elements = elements(&set)?;
+                            let elements = match self.target_of(variable as usize) {
+                                Some(target) => crate::sets::elements_like(&set, target)?,
+                                None => elements(&set)?,
+                            };
                             let is_in_order = elements.len() <= 1
                                 || self.is_in_normalized_order(args[1], context, 0)?;
                             let effects = self.effects();
@@ -1207,9 +1218,7 @@ impl<'ir> Evaluator<'ir> {
                     });
                     return Ok(true);
                 }
-                if let Some(target) = &self.target
-                    && !is_same(&target[variable as usize], &value)
-                {
+                if self.is_off_target(variable as usize, &value) {
                     return Ok(true);
                 }
                 return then(self);

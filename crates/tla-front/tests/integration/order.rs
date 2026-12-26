@@ -1,8 +1,20 @@
-//! TLC's orders on a small spec. `scripts/front-differential.ts order` holds the Rust orders to the
-//! TypeScript ones on every corpus model.
+//! TLC's orders on a small spec.
 
 use tla_front::TlcVersion;
 use tla_front::order::TlcOrder;
+
+#[test]
+fn takes_no_string_for_an_extends_clause() {
+    let source = "---- MODULE Main ----\nVARIABLE x\nS == [a : {\"EXTENDS\"}]\n====";
+    let order = TlcOrder::new(source, &|_| None, TlcVersion::Master).expect("an order");
+    assert_eq!(
+        order
+            .get_declaration_order(true)
+            .expect("a declaration order")
+            .len(),
+        1
+    );
+}
 
 #[test]
 fn leaves_out_what_a_theorem_assume_declares() {

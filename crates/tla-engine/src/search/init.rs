@@ -72,31 +72,39 @@ fn state_key<E: Entries>(
     fingerprints.get_state(&machine.store, key, order)
 }
 
+/// Each thread makes its own worker: buffers one thread made for all would lie side by side, and
+/// threads that write to one cache line wait for each other.
 #[inline(never)]
 pub(super) fn new_workers<'p>(
+    pool: &Pool,
     program: &'p Program,
     machine: &Machine<'p>,
     canonicalizer: Option<&Canonicalizer>,
-    (count, memo_entries): (usize, usize),
+    memo_entries: usize,
 ) -> Vec<Worker<'p>> {
-    (0..count)
-        .map(|_| Worker {
-            machine: {
-                let mut worker = Machine::new(program, Store::placeholder());
-                worker.limit_memo(memo_entries / count);
-                worker.assigned_shapes = machine
-                    .assigned_shapes
-                    .as_ref()
-                    .map(|joins| joins.iter().map(|_| ShapeJoin::default()).collect());
-                worker
-            },
-            fingerprints: Fingerprints::with_entries(program.polynomial()),
-            canonicalizer: canonicalizer.map(Canonicalizer::fresh),
-            bound: machine.store.value_count() as Id,
-            imported: Vec::new(),
-            spare: Spare::default(),
-        })
-        .collect()
+    let count = pool.threads();
+    let bound = machine.store.value_count() as Id;
+    let shapes = machine.assigned_shapes.as_ref().map(Vec::len);
+    pool.scope(|scope| {
+        let round = scope.post((0..count).map(|_| {
+            let canonicalizer = canonicalizer.map(Canonicalizer::fresh);
+            move || {
+                let mut machine = Machine::new(program, Store::placeholder());
+                machine.limit_memo(memo_entries / count);
+                machine.assigned_shapes =
+                    shapes.map(|count| (0..count).map(|_| ShapeJoin::default()).collect());
+                Worker {
+                    machine,
+                    fingerprints: Fingerprints::with_entries(program.polynomial()),
+                    canonicalizer,
+                    bound,
+                    imported: Vec::new(),
+                    spare: Spare::default(),
+                }
+            }
+        }));
+        round.join()
+    })
 }
 
 struct Walk<'s> {

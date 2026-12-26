@@ -5,7 +5,7 @@ use crate::ast::*;
 use crate::errors::{SanyError, SyntaxError, SyntaxFailure, format_range};
 use crate::hash::FastSet;
 use crate::json::write_js_string;
-use crate::lexer::{Token, TokenKind, has_earlier_header, tokenize};
+use crate::lexer::{Token, TokenKind, get_token_value, has_earlier_header, tokenize};
 use crate::sany_parse_error::get_sany_parse_error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +262,12 @@ struct Peeked {
     column: u32,
 }
 
+impl Peeked {
+    fn value(&self) -> Rc<str> {
+        get_token_value(self.kind, &self.text)
+    }
+}
+
 const NO_OFFSIDE: i64 = -1;
 
 struct Parser {
@@ -477,7 +483,7 @@ impl Parser {
     fn get_definition_end(&self, fallback: Position) -> Position {
         self.tokens[self.unit_start.min(self.index)..self.index]
             .iter()
-            .find(|token| &*token.text == "==" && token.kind != TokenKind::String)
+            .find(|token| &*token.text == "==")
             .map_or(fallback, |equals| Position {
                 line: equals.line,
                 column: equals.end_column + 1,
@@ -520,7 +526,7 @@ impl Parser {
             return text.to_string();
         }
         if token.kind == TokenKind::String {
-            return Self::quoted(text);
+            return Self::quoted(&token.value());
         }
         if self.is_tlapm_keyword(token) {
             return format!("keyword {text}");
@@ -535,9 +541,7 @@ impl Parser {
         if token.kind == TokenKind::End {
             return "end of input".to_string();
         }
-        let mut quoted = String::new();
-        write_js_string(&mut quoted, &token.text);
-        quoted
+        Self::quoted(&token.value())
     }
 
     fn quoted(text: &str) -> String {
@@ -579,10 +583,7 @@ impl Parser {
 
     fn is_at(&self, text: &str, offset: usize) -> bool {
         let token = self.raw(offset);
-        &*token.text == text
-            && token.kind != TokenKind::String
-            && token.kind != TokenKind::End
-            && !self.is_offside(token)
+        &*token.text == text && token.kind != TokenKind::End && !self.is_offside(token)
     }
 
     fn advance(&mut self) -> Parsed<Token> {
@@ -667,11 +668,10 @@ impl Parser {
 
     fn expect_substitution_target(&mut self) -> Parsed<Name> {
         let token = self.peek(0);
-        let is_operator = token.kind != TokenKind::String
-            && (is_definable_prefix(&token.text)
-                || is_infix(&token.text)
-                || is_postfix(&token.text)
-                || &*token.text == "'");
+        let is_operator = is_definable_prefix(&token.text)
+            || is_infix(&token.text)
+            || is_postfix(&token.text)
+            || &*token.text == "'";
         if !is_operator {
             return self.expect_identifier();
         }
@@ -955,9 +955,7 @@ impl Parser {
             );
             return Ok(self.with_range(reference, self.index - 1));
         }
-        let is_prefix_alone = token.kind != TokenKind::String
-            && is_operator_argument(&token.text)
-            && self.is_standalone(token.line);
+        let is_prefix_alone = is_operator_argument(&token.text) && self.is_standalone(token.line);
         if is_prefix_alone {
             self.index += 1;
             let location = self.location_of(&raw);
@@ -1031,7 +1029,7 @@ impl Parser {
     /// `(\\X)` as the operators `\\oplus`, `\\ominus`, `\\oslash` and `\\otimes`.
     fn is_tlapm_incomplete(&self, token: &Peeked) -> bool {
         let text = &*token.text;
-        if !self.is_tlapm() || token.kind == TokenKind::String {
+        if !self.is_tlapm() {
             return false;
         }
         if is_prefix_operator_reference(text)
@@ -1428,7 +1426,7 @@ impl Parser {
                         || is_prefix_operator_reference(&next.text)))
                 // SANY's parser reads a prefix operator or the prime as a selector's name too,
                 // which names no operator a module defines.
-                || (!self.is_library() && next.kind != TokenKind::String
+                || (!self.is_library()
                     && (is_definable_prefix(&next.text) || &*next.text == "'")))
     }
 
@@ -1659,7 +1657,9 @@ impl Parser {
             }
             TokenKind::String => {
                 return Ok(located(
-                    ExpressionKind::String { value: token.text },
+                    ExpressionKind::String {
+                        value: token.value(),
+                    },
                     location,
                 ));
             }
@@ -1936,7 +1936,7 @@ impl Parser {
                     column: token.column,
                 };
                 Err(self.unexpected_at(
-                    &format!("Unexpected {}", Self::quoted(&token.text)),
+                    &format!("Unexpected {}", Self::quoted(&token.value())),
                     &unexpected,
                 ))
             }
@@ -2350,8 +2350,7 @@ impl Parser {
             ];
             return self.parse_operator(operator, params, is_local, location);
         }
-        let is_prefix_definition =
-            token.kind != TokenKind::String && is_definable_prefix(&token.text);
+        let is_prefix_definition = is_definable_prefix(&token.text);
         // SANY's parser reads a definition of the prime too, which its generator rejects.
         let is_postfix_definition = token.kind == TokenKind::Identifier
             && (is_postfix(&next.text) || (!self.is_library() && &*next.text == "'"))
@@ -2383,9 +2382,9 @@ impl Parser {
             let bounds = self.with_bracket_layout(Self::parse_bounds)?;
             // SANY finds where a definition starts from its `==` back, by pairing brackets. A `]_`
             // ends none, and the first `==` here is that of a LET in the bounds.
-            self.is_doubtful |= self.tokens[start..self.index].iter().any(|token| {
-                token.kind != TokenKind::String && matches!(&*token.text, "]_" | "LET")
-            });
+            self.is_doubtful |= self.tokens[start..self.index]
+                .iter()
+                .any(|token| matches!(&*token.text, "]_" | "LET"));
             self.expect("]")?;
             self.expect("==")?;
             let body = Rc::new(self.parse_expression(0)?);
@@ -2569,8 +2568,7 @@ impl Parser {
         let token = self.peek(0);
         let next = self.peek(1);
         if token.kind != TokenKind::Identifier {
-            return token.kind != TokenKind::String
-                && is_definable_prefix(&token.text)
+            return is_definable_prefix(&token.text)
                 && next.kind == TokenKind::Identifier
                 && self.is_at("==", 2);
         }
@@ -3385,8 +3383,6 @@ impl Parser {
                 self.advance()?;
                 continue;
             }
-            // The names below are SANY's keywords, and not strings of the same text.
-            self.is_doubtful |= token.kind == TokenKind::String;
             match &*token.text {
                 "CONSTANT" | "CONSTANTS" => {
                     let token = self.advance()?;
@@ -3554,7 +3550,7 @@ fn parse(
 /// The forms known aren't all there are. SANY reads a tuple after a `{` as a bound first, so a
 /// module with one goes to SANY's grammar whole, whatever else it holds.
 fn has_doubtful_tokens(tokens: &[Token]) -> bool {
-    let is = |token: &Token, text: &str| token.kind != TokenKind::String && &*token.text == text;
+    let is = |token: &Token, text: &str| &*token.text == text;
     tokens.windows(3).any(|next| {
         let [first, second, third] = next else {
             return false;
@@ -3571,13 +3567,6 @@ fn has_doubtful_tokens(tokens: &[Token]) -> bool {
                 let is_keyword = is(second, "MODULE");
                 is_keyword && first.line != second.line
                     || !is_keyword && second.text.starts_with("MODULE")
-            }
-            // This parser takes some tokens by their text, which may be a string's.
-            TokenKind::String => {
-                matches!(
-                    &*first.text,
-                    "<<" | ">>" | ":" | "@" | "(" | "/\\" | "\\/" | "/\\\\" | "\\\\/"
-                )
             }
             // belchDEF scans keyword tokens even when they name a record field, which can stop
             // it, and starts a definition at a prefix operator that ends what comes before it.

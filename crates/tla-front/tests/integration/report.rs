@@ -1,5 +1,4 @@
-//! What SANY prints for a small spec. `scripts/front-differential.ts sany-text` holds the Rust text
-//! to the TypeScript one on every corpus spec.
+//! What SANY prints for a small spec.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -907,6 +906,17 @@ fn reports_a_def_entry_with_arguments_after_two_or_three_prefix_elements() {
         "Parsing file Main File\nSemantic processing of module Main\nSemantic errors:\n\n*** Errors: 11\n\nline 6, col 21 to line 6, col 31 of module Main\n\nWas expecting a GeneralId.\n\n\nline 6, col 21 to line 6, col 25 of module Main\n\nUnexpected token found.\n\n\nline 6, col 21 to line 6, col 25 of module Main\n\nNeed name or step number here, not `N_IdPrefixElement'.\n\n\nline 6, col 21 to line 6, col 31 of module Main\n\nDEF clause entry should describe a defined operator.\n\n\nline 6, col 34 to line 6, col 43 of module Main\n\nWas expecting a GeneralId.\n\n\nline 6, col 34 to line 6, col 35 of module Main\n\nUnexpected token found.\n\n\nline 6, col 34 to line 6, col 35 of module Main\n\nSelector `N_IdPrefixElement' should not have argument(s).\n\n\nline 6, col 34 to line 6, col 43 of module Main\n\nDEF clause entry should describe a defined operator.\n\n\nline 6, col 46 to line 6, col 46 of module Main\n\nSelector `I' should not have argument(s).\n\n\nline 6, col 46 to line 6, col 51 of module Main\n\nDEF clause entry should describe a defined operator.\n\n\nline 6, col 14 to line 6, col 51 of module Main\n\nEmpty BY\n\n\n"
     );
     assert!(report.is_failed && !report.is_aborted);
+}
+
+// SANY names a prefix operator parameter written `~ _` by its image, which the front end doesn't
+// follow.
+#[test]
+fn declines_a_prefix_operator_parameter() {
+    let report = get_report(
+        "prefix-parameter",
+        "---- MODULE Main ----\nop(~ _) == 1\n====\n",
+    );
+    assert!(matches!(report, Err(FrontError::NotYet(_))));
 }
 
 #[test]

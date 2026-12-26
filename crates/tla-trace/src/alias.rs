@@ -185,7 +185,7 @@ impl Rebuilder<'_> {
                 }
             }
         };
-        let context = run(evaluator.scope_context(ir.model.scope))?;
+        let context = run(evaluator.scope_context(ir.model.scope))?.perhaps_bound();
         if trace.is_successor_lost
             && let Ok(node) = &body
             && evaluator.has_effect(*node, &context)

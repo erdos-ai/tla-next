@@ -795,7 +795,6 @@ pub(crate) fn may_print(ir: &Ir) -> bool {
                 }
             }
             NodeKind::Reference(target) => pending.push(*target),
-            NodeKind::SetFilter { bound, predicate } => pending.extend([bound.set, *predicate]),
             _ => pending.extend(kind.children()),
         }
     }

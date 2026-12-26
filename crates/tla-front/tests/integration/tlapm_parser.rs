@@ -1,6 +1,4 @@
-//! The parser in tlapm's mode, on the cases `src/parser.ts` decides only in that mode, with the
-//! results `parseTlapmModule` gives. `scripts/front-differential.ts tlapm-ast` holds the two to
-//! the same AST and failures on every corpus module.
+//! The parser in tlapm's mode, on the cases it decides only in that mode.
 
 use tla_front::dump;
 use tla_front::parser::{parse_module, parse_tlapm_module};
@@ -174,4 +172,24 @@ fn locates_a_joined_fairness_subscript_at_the_operator() {
         subscript_range(&out),
         r#"{"end":{"column":12,"line":2},"module":"M","start":{"column":9,"line":2}}"#
     );
+}
+
+#[test]
+fn names_a_string_by_its_quotes_whatever_it_holds() {
+    for text in ["a", "(", "----", "TRUE", "<<"] {
+        let error =
+            parse_tlapm_module(&module(&format!("x == 1 \"{text}\"")), None).expect_err("an error");
+        assert_eq!(
+            error.failure.expect("a failure").reason,
+            format!("Unexpected \"{text}\"")
+        );
+    }
+}
+
+#[test]
+fn takes_no_string_for_the_keyword_of_a_unit() {
+    for keyword in ["USE", "ASSUME", "THEOREM"] {
+        let source = module(&format!("x == 1\n\"{keyword}\" TRUE"));
+        assert!(parse_tlapm_module(&source, None).is_err(), "{keyword}");
+    }
 }

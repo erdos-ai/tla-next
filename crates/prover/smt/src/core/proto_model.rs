@@ -378,16 +378,6 @@ impl ProtoModel {
             .get_mut(decl as u32, m.get_decl_hash(decl))
     }
 
-    /// The constants, in the order they were registered.
-    pub fn get_const_decls(&self) -> &[Decl] {
-        &self.const_decls
-    }
-
-    /// The functions, in the order they were registered.
-    pub fn get_func_decls(&self) -> &[Decl] {
-        &self.func_decls
-    }
-
     /// model_core::register_decl: the model holds the declaration and the value.
     pub fn register_const(
         &mut self,

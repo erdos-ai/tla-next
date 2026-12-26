@@ -2656,26 +2656,8 @@ pub fn is_command_line_invariant(name: &str) -> bool {
     name.starts_with("__DebuggerExpr__")
 }
 
-pub fn get_specification(
-    config: &crate::config::ModelConfig,
-    environment: &Environment,
-    facts: &DefinitionFacts,
-    version: TlcVersion,
-    evaluator: Option<&Evaluator>,
-) -> Result<Specification> {
-    let mut subscripts = Vec::new();
-    read_specification(
-        config,
-        environment,
-        facts,
-        version,
-        evaluator,
-        &mut subscripts,
-    )
-}
-
-/// `get_specification`, which gives the subscripts it read in `subscripts` as it fails too: TLC
-/// warns of each as it reads it, before an error after it.
+/// Gives the subscripts it read in `subscripts` as it fails too: TLC warns of each as it reads it,
+/// before an error after it.
 pub fn read_specification(
     config: &crate::config::ModelConfig,
     environment: &Environment,

@@ -92,7 +92,8 @@ pub struct Trace {
     pub trace_output: Vec<crate::OutputEvent>,
     /// The final state is the held successor that TLC failed to recover by replay.
     pub is_successor_lost: bool,
-    /// States enumerated through the first match for a one-state trace, when in TLC order.
+    /// States enumerated through the first match for a one-state trace, when in TLC order, where
+    /// `Rebuilder::count_initial_states` asks for it.
     pub initial_count: Option<u64>,
     pub(crate) quiet_prefixes: Option<Vec<bool>>,
 }

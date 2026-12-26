@@ -347,6 +347,9 @@ fn rebuild(
             if let Some(workers) = workers {
                 rebuilder.set_workers(workers);
             }
+            if checks.is_some_and(|checks| checks.rejected.is_some()) {
+                rebuilder.count_initial_states();
+            }
             let mut trace = if matches!(recorded.simulation, Some(SimulatedStates::Held)) {
                 rebuilder.set_simulation();
                 let actions = std::iter::once(None).chain(labels.iter().copied());

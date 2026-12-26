@@ -1,13 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use tla_front::report::ModuleOrigin;
 use tla_front::{TlcVersion, get_standard_module};
 
-use crate::args::{Java, get_java_launch};
-use crate::files::FileDescriber;
-use crate::host::{FileKind, Files, Host};
+use crate::host::Host;
 use crate::host_path::Platform;
-use crate::jar::{get_standard_modules_url, get_tools_jar, is_174};
 
 /// The directories TLC's resolver finds a spec's modules in, in its order, for the spec at
 /// `main_file`, the path TLC was given without `.tla` (`SimpleFilenameToStream`): an absolute
@@ -179,208 +175,6 @@ pub fn get_missing_spec_message(host: &dyn Host, given: &str, libraries: &[Strin
     )
 }
 
-/// What TLC 1.7.4 prints of a module file it doesn't find, `file_name`, as its resolver says the
-/// last file it looked for and the directories it looked in, the jar's standard modules last.
-pub fn get_missing_file_message_174(
-    host: &dyn Host,
-    spec: &str,
-    file_name: &str,
-    libraries: &[String],
-    jar: Option<&str>,
-) -> String {
-    let platform = host.platform();
-    let current = host.current_dir();
-    let spec_directory = &spec[..platform.last_separator(spec).map_or(0, |end| end + 1)];
-    let is_spec_absolute = platform.is_absolute(spec);
-    let directories: Vec<String> = if !is_spec_absolute && !spec_directory.is_empty() {
-        vec![spec_directory.to_string()]
-    } else {
-        libraries
-            .iter()
-            .map(|directory| {
-                if directory.ends_with(|character| platform.is_separator(character)) {
-                    directory.clone()
-                } else {
-                    format!("{directory}/")
-                }
-            })
-            .collect()
-    };
-    let last = directories.last().map_or_else(
-        || {
-            if is_spec_absolute {
-                spec_directory.to_string()
-            } else {
-                String::new()
-            }
-        },
-        Clone::clone,
-    );
-    let path = format!("{last}{file_name}");
-    let path = if platform.is_absolute(&path) {
-        path
-    } else {
-        format!("{}/{path}", current.display())
-    };
-    let looked: Vec<String> = directories
-        .into_iter()
-        .chain(jar.map(|jar| {
-            get_standard_modules_url(Path::new(
-                &platform.resolve(&current.to_string_lossy(), jar),
-            ))
-        }))
-        .collect();
-    format!(
-        "File does not exist: {path} while looking in these directories: {}",
-        looked.join(", ")
-    )
-}
-
-/// What the CLI's TypeScript check asks of where TLC finds the files of the spec it was `given` on
-/// the command line `args` (`resolveFiles` in `tla-next-host`).
-pub enum Resolved {
-    /// The spec TLC checks, the name SANY gives it, the directories TLC finds its modules in, its
-    /// configuration, a file TLC finds there but can't read, and what TLC prints where it doesn't
-    /// find the spec.
-    Spec {
-        path: String,
-        name: String,
-        directories: Vec<String>,
-        config: Config,
-        unreadable: Option<PathBuf>,
-        missing: Option<String>,
-    },
-    Module(Result<Option<String>, PathBuf>),
-    Class(Option<(PathBuf, Vec<u8>)>),
-    /// The path TLC prints for the file SANY parses a module from, or what TLC 1.7.4 prints of a
-    /// module it doesn't find.
-    Text(String),
-    NotNative(String),
-}
-
-/// Resolves `request` for the spec `given`, with `.tla`: `spec`, `module:<name>`, `class:<name>`,
-/// `file:<origin>:<name>` (`file`, `root file` or `standard`), or `missing:<file name>`, what TLC
-/// 1.7.4 prints of a module file it doesn't find. `args` is the Java launch, if any, then only the
-/// options that name files, `-config` and `-metadir` each with its value, as the TypeScript check
-/// parsed them: it takes options the binary's parser declines.
-pub fn resolve_files(args: &[String], given: &str, request: &str, host: &dyn Host) -> Resolved {
-    let platform = host.platform();
-    let (args, java) = match get_java_launch(args, platform) {
-        Some(launch) => (launch.args, launch.java),
-        None => (args.to_vec(), Java::default()),
-    };
-    let jar = java
-        .class_path
-        .as_deref()
-        .and_then(|class_path| get_tools_jar(class_path, platform));
-    let version = match (java.tlc_version, jar) {
-        (Some(version), _) => version,
-        (None, Some(jar)) => match is_174(host, jar) {
-            Ok(true) => TlcVersion::V1_7_4,
-            Ok(false) => TlcVersion::Master,
-            Err(reason) => return Resolved::NotNative(format!("the version of {jar}: {reason}")),
-        },
-        (None, None) => TlcVersion::Master,
-    };
-    let get_option = |name: &str| {
-        args.chunks(2)
-            .find(|option| option[0] == name)
-            .and_then(|option| option.get(1))
-            .map(String::as_str)
-    };
-    let main_file = given.strip_suffix(".tla").unwrap_or(given);
-    let directories = get_module_directories(platform, main_file, &java.libraries);
-    let spec = find_spec(host, given, &java.libraries);
-    let paths: Vec<&Path> = directories.iter().map(Path::new).collect();
-    if request == "spec" {
-        let config = find_config(
-            host,
-            get_option("-config"),
-            main_file,
-            &directories,
-            version,
-        );
-        let stem = platform.file_name(main_file).to_string();
-        let unreadable = match &config {
-            Config::Found(path) => Some(path.clone()),
-            _ => None,
-        }
-        .into_iter()
-        .chain([PathBuf::from(&spec)])
-        .find(|path| host.kind(path) == FileKind::Directory);
-        let missing = (!host.is_file(Path::new(&spec))
-            && get_standard_module(&stem, version).is_none())
-        .then(|| match version {
-            TlcVersion::Master => get_missing_spec_message(host, given, &java.libraries),
-            TlcVersion::V1_7_4 => get_missing_file_message_174(
-                host,
-                &spec,
-                &format!("{stem}.tla"),
-                &java.libraries,
-                jar,
-            ),
-        });
-        return Resolved::Spec {
-            name: if platform.is_absolute(main_file) {
-                stem
-            } else {
-                main_file.to_string()
-            },
-            path: spec,
-            directories,
-            config,
-            unreadable,
-            missing,
-        };
-    }
-    if let Some(name) = request.strip_prefix("module:") {
-        return Resolved::Module(load_module(host, &paths, name));
-    }
-    if let Some(name) = request.strip_prefix("class:") {
-        return Resolved::Class(load_class(host, &paths, name));
-    }
-    if let Some(file_name) = request.strip_prefix("missing:") {
-        return Resolved::Text(get_missing_file_message_174(
-            host,
-            &spec,
-            file_name,
-            &java.libraries,
-            jar,
-        ));
-    }
-    let Some((origin, name)) = request
-        .strip_prefix("file:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
-        return Resolved::NotNative(format!("the request {request}"));
-    };
-    let origin = match origin {
-        "file" => ModuleOrigin::File,
-        "root file" => ModuleOrigin::RootFile,
-        _ => ModuleOrigin::Standard,
-    };
-    let files = Files {
-        parent_runtime: tla_front::model::ParentRuntime::Unknown,
-        java_profile: java.origin_profile(jar),
-        spec: Path::new(&spec),
-        main_file,
-        directories: &directories,
-        temporary: java.temporary_directory.as_deref(),
-        metadir: get_option("-metadir"),
-        jar,
-        is_174: version == TlcVersion::V1_7_4,
-        root_extendees: &[],
-        appended: "",
-        runtime: Default::default(),
-        lint_codes: Default::default(),
-        sany_callers: None,
-    };
-    match FileDescriber::new(&files, host).describe(name, origin) {
-        Ok(text) => Resolved::Text(text),
-        Err(reason) => Resolved::NotNative(reason),
-    }
-}
-
 fn collapse_separators(path: &str) -> String {
     let mut collapsed = String::new();
     for character in path.chars() {
@@ -410,8 +204,12 @@ pub fn get_java_absolute(platform: Platform, current: &str, path: &str) -> Strin
 mod tests {
     use std::time::SystemTime;
 
+    use tla_front::report::ModuleOrigin;
+
     use super::*;
-    use crate::host::{FileDescription, Machine, SystemHost};
+    use crate::args::{Launch, get_java_launch};
+    use crate::files::FileDescriber;
+    use crate::host::{FileDescription, FileKind, Files, Machine, SystemHost};
     use crate::zone::Zone;
 
     struct WindowsHost {
@@ -612,23 +410,28 @@ mod tests {
         args.iter().map(|&arg| arg.to_string()).collect()
     }
 
+    fn launch(args: &[&str]) -> Launch {
+        get_java_launch(&strings(args), Platform::Windows).expect("a Java launch")
+    }
+
     fn get_spec(host: &WindowsHost, args: &[&str], given: &str) -> (String, Vec<String>, Config) {
-        match resolve_files(&strings(args), given, "spec", host) {
-            Resolved::Spec {
-                path,
-                directories,
-                config,
-                ..
-            } => (path, directories, config),
-            _ => panic!("no spec"),
-        }
+        let Launch { args, java, .. } = launch(args);
+        let main_file = given.strip_suffix(".tla").unwrap_or(given);
+        let directories = get_module_directories(Platform::Windows, main_file, &java.libraries);
+        let config = args
+            .iter()
+            .position(|arg| arg == "-config")
+            .map(|index| args[index + 1].as_str());
+        let config = find_config(host, config, main_file, &directories, TlcVersion::Master);
+        (find_spec(host, given, &java.libraries), directories, config)
     }
 
     fn get_module(host: &WindowsHost, args: &[&str], given: &str, name: &str) -> Option<String> {
-        match resolve_files(&strings(args), given, &format!("module:{name}"), host) {
-            Resolved::Module(Ok(text)) => text,
-            _ => panic!("no module"),
-        }
+        let main_file = given.strip_suffix(".tla").unwrap_or(given);
+        let libraries = launch(args).java.libraries;
+        let directories = get_module_directories(Platform::Windows, main_file, &libraries);
+        let directories: Vec<&Path> = directories.iter().map(Path::new).collect();
+        load_module(host, &directories, name).expect("a readable module")
     }
 
     #[test]

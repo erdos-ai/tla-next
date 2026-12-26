@@ -311,7 +311,6 @@ impl Ir {
                             pending.push(self.definitions[index as usize]);
                         }
                     }
-                    NodeKind::SetFilter { bound, .. } => pending.push(bound.set),
                     _ => {}
                 }
                 pending.extend(kind.children());
@@ -1150,8 +1149,9 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    /// The expressions directly inside a node, as `collectChildren` finds them. A reference has
-    /// none: it stands for the node it names.
+    /// The expressions written directly inside a node, every one of them. What a node names but
+    /// doesn't hold isn't among them: the node a reference stands for, the definition a name
+    /// resolves to, and the expression a subexpression selects, of which only the arguments are.
     pub fn children(&self) -> Vec<NodeId> {
         let mut children = Vec::new();
         match self {
@@ -1208,7 +1208,7 @@ impl NodeKind {
                 children.extend(set);
                 children.push(*body);
             }
-            NodeKind::SetFilter { predicate, .. } => children.push(*predicate),
+            NodeKind::SetFilter { bound, predicate } => children.extend([bound.set, *predicate]),
             NodeKind::FunctionSet { domain, range } => children.extend([*domain, *range]),
             NodeKind::Record(fields) | NodeKind::RecordSet(fields) => {
                 children.extend(fields.iter().map(|(_, value)| *value))

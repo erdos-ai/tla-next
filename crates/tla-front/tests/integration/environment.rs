@@ -1,5 +1,4 @@
-//! Linking and name resolution on small specs. `scripts/front-differential.ts resolve` holds the
-//! Rust environment to the TypeScript one on every corpus module.
+//! Linking and name resolution on small specs.
 
 use tla_front::TlcVersion;
 use tla_front::ast::{DefinitionKind, Expression, ExpressionKind};

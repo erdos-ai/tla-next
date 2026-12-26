@@ -23,6 +23,8 @@ interface SuiteModel {
   config: string;
   style: string;
   isUsingLibrary?: boolean;
+  // Runs TLC and TLA Next as a user does by default, without -nowarning.
+  isWarningEnabled?: boolean;
   expected?: ExpectedResult;
 }
 
@@ -185,7 +187,7 @@ const parseTlaRsOutput = (stdout: string, stderr: string): Outcome => {
 const getTlcOptions = (workers: string, model: SuiteModel, metadataDirectory: string) => [
   "-workers",
   workers,
-  "-nowarning",
+  ...(model.isWarningEnabled ? [] : ["-nowarning"]),
   "-seed",
   String(TLC_SEED),
   "-fp",
@@ -411,11 +413,11 @@ const environment = Object.fromEntries(
   Object.entries(process.env).filter((entry) => entry[0] !== "TLA_NEXT_ENGINE"),
 );
 
-const run = (command: string[], cwd: string, settings: Record<string, string> = {}) => {
+const run = (command: string[], cwd: string) => {
   const result = Bun.spawnSync({
     cmd: command,
     cwd,
-    env: { ...environment, ...settings },
+    env: environment,
     stdout: "pipe",
     stderr: "pipe",
     ...(timeoutSeconds === undefined
@@ -636,17 +638,6 @@ const results = models.map((model, index) => {
         }
       });
   }
-  const prober = checkers.find((checker) => checker.name === baseline);
-  const engineLine =
-    baseline === "native" || baseline?.startsWith("native:")
-      ? undefined
-      : run(
-          prober?.getCommand(model, tmpdir()) ?? getBunCommand(model, tmpdir()),
-          model.directory,
-          { TLA_NEXT_ENGINE: "debug" },
-        )
-          .output.match(/^\[engine\] .*$/gm)
-          ?.at(-1);
   const measurements = Object.fromEntries(
     checkers.map((checker) => {
       const all = measurementsByChecker.get(checker.name) ?? [];
@@ -710,7 +701,7 @@ const results = models.map((model, index) => {
         (checker) =>
           `${checker.name} ${measurements[checker.name].wallMilliseconds}ms/${measurements[checker.name].cpuMilliseconds}ms cpu ${measurements[checker.name].verdict}${measurements[checker.name].verdict === "agrees" ? "" : ` (${measurements[checker.name].message ?? measurements[checker.name].outcome})`}`,
       )
-      .join("\n  ")}\n  ${engineLine ?? "[engine] no report"}`,
+      .join("\n  ")}`,
   );
   if (problems.length > 0) console.error(`!!! ${model.id}: ${problems.join(", ")}`);
   return {
@@ -720,7 +711,6 @@ const results = models.map((model, index) => {
     reference: reference && describeOutcome(reference),
     distinctStates: reference?.distinctStates,
     problems,
-    engine: engineLine?.replace(/^\[engine\] /, ""),
     measurements,
   };
 });
@@ -756,14 +746,6 @@ const getGeometricMean = (ratios: (number | undefined)[]) => {
     ? undefined
     : Math.exp(defined.reduce((sum, ratio) => sum + Math.log(ratio), 0) / defined.length);
 };
-const getEngineLabel = (engine: string | undefined) =>
-  engine === undefined
-    ? "?"
-    : engine.startsWith("checked")
-      ? "ran"
-      : engine.startsWith("found")
-        ? "searched"
-        : engine.replace(/ after \d+ ms/, "").split(":")[0];
 const formatCell = (result: Result, name: string) => {
   const measurement = result.measurements[name];
   const time = `${formatSeconds(measurement.wallMilliseconds)} (${formatSeconds(measurement.cpuMilliseconds)})`;
@@ -785,7 +767,6 @@ console.table(
     ...Object.fromEntries(
       checkers.map((checker) => [checker.name, formatCell(result, checker.name)]),
     ),
-    engine: getEngineLabel(result.engine),
   })),
 );
 const summary = competitors.map((checker) => ({
@@ -853,8 +834,8 @@ if (markdownPath !== undefined) {
       ]),
     ),
     "",
-    row(["Model", "Distinct states", ...checkers.map((checker) => checker.name), "Engine"]),
-    row(["---", "---:", ...checkers.map(() => "---:"), "---"]),
+    row(["Model", "Distinct states", ...checkers.map((checker) => checker.name)]),
+    row(["---", "---:", ...checkers.map(() => "---:")]),
     ...results.map((result) =>
       row([
         result.id,
@@ -862,7 +843,6 @@ if (markdownPath !== undefined) {
         ...checkers.map(
           (checker) => `${formatCell(result, checker.name)}${spread(result, checker.name)}`,
         ),
-        getEngineLabel(result.engine),
       ]),
     ),
     "",

@@ -39,7 +39,9 @@ impl TokenKind {
     }
 }
 
-/// `spelling` holds the text of an operator written as a synonym, such as `(+)` for `\oplus`.
+/// `text` holds a string as the source spells it, in its quotes, so that it equals no operator or
+/// keyword: `value` reads what it stands for. `spelling` holds the text of an operator written as a
+/// synonym, such as `(+)` for `\oplus`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,
@@ -48,6 +50,46 @@ pub struct Token {
     pub line: u32,
     pub column: u32,
     pub end_column: u32,
+}
+
+impl Token {
+    /// The characters of a string, and the text of any other token.
+    pub fn value(&self) -> Rc<str> {
+        get_token_value(self.kind, &self.text)
+    }
+}
+
+pub(crate) fn get_token_value(kind: TokenKind, text: &Rc<str>) -> Rc<str> {
+    if kind != TokenKind::String {
+        return text.clone();
+    }
+    let quoted = &text[1..text.len() - 1];
+    if !quoted.contains('\\') {
+        return Rc::from(quoted);
+    }
+    let mut value = String::with_capacity(quoted.len());
+    let mut characters = quoted.chars();
+    while let Some(character) = characters.next() {
+        value.push(match character {
+            '\\' => characters
+                .next()
+                .and_then(get_escaped)
+                .expect("an escape the lexer takes"),
+            _ => character,
+        });
+    }
+    Rc::from(value)
+}
+
+fn get_escaped(character: char) -> Option<char> {
+    Some(match character {
+        'n' => '\n',
+        't' => '\t',
+        'r' => '\r',
+        'f' => '\u{c}',
+        '\\' | '"' => character,
+        _ => return None,
+    })
 }
 
 const KEYWORDS: &[&str] = &[
@@ -584,37 +626,29 @@ impl<'a> Lexer<'a> {
     fn read_string(&mut self) -> Result<(), SyntaxError> {
         let line = self.line;
         let column = self.get_column();
-        let mut text = String::new();
+        let start = self.index;
         self.advance(1);
         loop {
             match self.bytes.get(self.index) {
                 Some(b'"') => break,
                 None | Some(b'\n' | b'\r') => return Err(self.error("Unterminated string")),
                 Some(b'\\') => {
-                    let escaped = match self.bytes.get(self.index + 1) {
-                        Some(b'n') => '\n',
-                        Some(b't') => '\t',
-                        Some(b'r') => '\r',
-                        Some(b'f') => '\u{c}',
-                        Some(b'\\') => '\\',
-                        Some(b'"') => '"',
-                        _ => return Err(self.error("Invalid escape in string")),
-                    };
-                    text.push(escaped);
+                    let escaped = self.bytes.get(self.index + 1);
+                    if escaped.is_none_or(|byte| get_escaped(char::from(*byte)).is_none()) {
+                        return Err(self.error("Invalid escape in string"));
+                    }
                     self.advance(2);
                 }
-                Some(_) => {
-                    let character = self.source[self.index..].chars().next().unwrap_or('\0');
-                    text.push(character);
-                    self.advance(character.len_utf8());
-                }
+                Some(_) => self.advance(1),
             }
         }
         self.advance(1);
         let end_column = self.get_column() - 1;
+        let source = self.source;
+        let text = self.name(&source[start..self.index]);
         self.tokens.push(Token {
             kind: TokenKind::String,
-            text: Rc::from(text),
+            text,
             spelling: None,
             line,
             column,

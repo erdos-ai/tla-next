@@ -50,6 +50,8 @@ pub struct Rebuilder<'ir> {
     pub(crate) fingerprints: Option<Rc<FingerprintLookup<'ir>>>,
     pub is_continued: bool,
     is_lost_successor_kept: bool,
+    /// Whether to count the initial states up to a trace's (`Trace::initial_count`).
+    is_initial_counted: bool,
     /// Whether evaluating an atom of the liveness checker may show or read more than its states,
     /// by its expression, its UNCHANGED and the scope they are in, none where that binds values
     /// alone, which don't decide it.
@@ -197,6 +199,7 @@ impl<'ir> Rebuilder<'ir> {
             fingerprints: None,
             is_continued: false,
             is_lost_successor_kept: false,
+            is_initial_counted: false,
             atom_effects: HashMap::new(),
             search_registers: None,
             is_unsourced: false,
@@ -308,6 +311,11 @@ impl<'ir> Rebuilder<'ir> {
     /// Keep the held successor and replay output when TLC cannot recover the last step.
     pub fn keep_lost_successor(&mut self) {
         self.is_lost_successor_kept = true;
+    }
+
+    /// Counts the initial states up to that of a trace of one state, which walks each of them.
+    pub fn count_initial_states(&mut self) {
+        self.is_initial_counted = true;
     }
 
     /// Takes TLC's registers as the search left them, which TLC's trace reads and sets again as
@@ -650,16 +658,40 @@ impl<'ir> Rebuilder<'ir> {
             .violation_random
             .filter(|_| matches!(self.key, Key::State));
         let registers = evaluator.registers.clone();
-        let mut initial_count = Some(0);
-        let initial = find(
-            evaluator,
-            key_of(0),
-            (ir.model.init, &context, true),
-            is_printing,
-            store,
-            &mut Target::new(first),
-            (states.len() == 1).then_some(&mut initial_count),
-        )?;
+        let mut initial_count = (self.is_initial_counted && states.len() == 1).then_some(0);
+        let is_silent = !evaluator.may_show(ir.model.init, &context);
+        // An initial state past the constraints prints as the walk held it, which the states
+        // before it may have sorted in part; any other prints sorted.
+        let is_direct = is_silent
+            && initial_count.is_none()
+            && matches!(key_of(0), Key::State)
+            && (states.len() > 1 || ir.model.constraints.is_empty());
+        let mut initial = None;
+        if is_direct {
+            evaluator.target = Some(first.iter().map(|&id| from_store(store, id).ok()).collect());
+            let found = find(
+                evaluator,
+                &Key::State,
+                (ir.model.init, &context, true),
+                false,
+                store,
+                &mut Target::new(first),
+                None,
+            );
+            evaluator.target = None;
+            initial = found?;
+        }
+        if initial.is_none() {
+            initial = find(
+                evaluator,
+                key_of(0),
+                (ir.model.init, &context, true),
+                is_printing && !is_silent,
+                store,
+                &mut Target::new(first),
+                initial_count.is_some().then_some(&mut initial_count),
+            )?;
+        }
         if is_initial_held {
             evaluator.registers = registers;
         }
@@ -834,11 +866,7 @@ impl<'ir> Rebuilder<'ir> {
         }
         evaluator.printed.clear();
         Ok(Some(Pass {
-            initial_count: if states.len() == 1 {
-                initial_count
-            } else {
-                None
-            },
+            initial_count,
             rebuilt,
             steps,
             initial_output,

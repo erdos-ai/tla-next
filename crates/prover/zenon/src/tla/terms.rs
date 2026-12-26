@@ -116,14 +116,6 @@ pub struct Literal<'a> {
     pub relation: Option<Expr>,
 }
 
-impl Literal<'_> {
-    pub fn relation_symbol(&self) -> &str {
-        self.relation
-            .as_ref()
-            .map_or("", |relation| &*relation.symbol)
-    }
-}
-
 pub fn get_literal<'a>(context: TlaContext<'a>, formula: &Expr, goalness: i64) -> Literal<'a> {
     let atom = if formula.kind == Kind::Not {
         formula.args[0].clone()

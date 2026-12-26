@@ -221,6 +221,8 @@ fn holds_how_each_junction_is_written() {
 #[test]
 fn refuses_a_damaged_file() {
     let (bytes, _) = read_golden("examples/specifications/transaction_commit/2PCwithBTM.ir");
+    let error = decode(&[1, 2, 3]).expect_err("part of a word");
+    assert_eq!(error.to_string(), "at word 0: 3 bytes are no IR");
     let error = decode(&bytes[..bytes.len() - 4]).expect_err("a truncated file");
     assert!(error.message.contains("don't make"), "{error}");
     let mut version = bytes.clone();

@@ -128,17 +128,27 @@ const run = (command: string, args: string[], cwd: string) => {
 };
 
 const WASM_TARGET = "wasm32-unknown-unknown";
+const WASM_PROFILE = "wasm";
 
 const buildWasm = () => {
   run(
     "cargo",
-    ["build", "--release", "--locked", "--package", "tla-next-wasm", "--target", WASM_TARGET],
+    [
+      "build",
+      "--profile",
+      WASM_PROFILE,
+      "--locked",
+      "--package",
+      "tla-next-wasm",
+      "--target",
+      WASM_TARGET,
+    ],
     NATIVE_DIRECTORY,
   );
   const directory = join(PACKAGE_DIRECTORY, "dist");
   mkdirSync(directory, { recursive: true });
   copyFileSync(
-    join(NATIVE_DIRECTORY, "target", WASM_TARGET, "release", "tla_next_wasm.wasm"),
+    join(NATIVE_DIRECTORY, "target", WASM_TARGET, WASM_PROFILE, "tla_next_wasm.wasm"),
     join(directory, WASM_FILE),
   );
   console.log(`Built ${join(directory, WASM_FILE)}`);

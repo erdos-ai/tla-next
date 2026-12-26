@@ -57,12 +57,10 @@ fn find_missing_host_function() -> Option<&'static str> {
     NAPI_NAMES
         .iter()
         .chain(store::NAPI_NAMES)
-        .chain(check::NAPI_NAMES)
         .find(|name| find_host_function(name).is_null())
         .map(|name| name.trim_end_matches('\0'))
 }
 
-mod check;
 mod store;
 
 type napi_env = *mut c_void;
@@ -72,7 +70,6 @@ type napi_callback = unsafe extern "C" fn(napi_env, napi_callback_info) -> napi_
 type napi_status = i32;
 
 const NAPI_OK: napi_status = 0;
-const NAPI_UINT8_ARRAY: i32 = 1;
 const NAPI_VERSION: i32 = 8;
 
 napi_functions! {
@@ -120,7 +117,6 @@ napi_functions! {
 
 enum Thrown {
     Error(&'static CStr),
-    TypeError(&'static CStr),
     WrongArgument(std::ffi::CString),
 }
 
@@ -141,7 +137,6 @@ unsafe fn guard(env: napi_env, body: impl FnOnce() -> Result<napi_value, Thrown>
     unsafe {
         match thrown {
             Thrown::Error(message) => napi_throw_error(env, null(), message.as_ptr()),
-            Thrown::TypeError(message) => napi_throw_type_error(env, null(), message.as_ptr()),
             Thrown::WrongArgument(message) => napi_throw_type_error(env, null(), message.as_ptr()),
         };
     }
@@ -165,37 +160,6 @@ unsafe extern "C" fn abi_version(env: napi_env, _info: napi_callback_info) -> na
             Ok(result)
         })
     }
-}
-
-unsafe fn get_bytes<'a>(env: napi_env, value: napi_value) -> Result<&'a [u8], Thrown> {
-    let mut is_typed_array = false;
-    if !value.is_null() {
-        status(unsafe { napi_is_typedarray(env, value, &mut is_typed_array) })?;
-    }
-    let not_bytes = Thrown::TypeError(c"check takes the engine IR as a Uint8Array");
-    if !is_typed_array {
-        return Err(not_bytes);
-    }
-    let (mut kind, mut length, mut data, mut offset) = (0, 0, null_mut(), 0);
-    status(unsafe {
-        napi_get_typedarray_info(
-            env,
-            value,
-            &mut kind,
-            &mut length,
-            &mut data,
-            null_mut(),
-            &mut offset,
-        )
-    })?;
-    if kind != NAPI_UINT8_ARRAY {
-        return Err(not_bytes);
-    }
-    Ok(if length == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) }
-    })
 }
 
 unsafe fn export(
@@ -242,30 +206,6 @@ unsafe extern "C" fn parse_config(env: napi_env, info: napi_callback_info) -> na
 
 unsafe extern "C" fn format_config(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe { frontend_call(env, info, crate::config::format_config) }
-}
-
-unsafe extern "C" fn sany_text(env: napi_env, info: napi_callback_info) -> napi_value {
-    unsafe {
-        guard(env, || {
-            let arguments = store::get_arguments::<6>(env, info)?
-                .into_iter()
-                .map(|argument| store::get_host(env, argument))
-                .collect::<Result<Vec<_>, _>>()?;
-            store::create_result(env, tla_next_host::sany::sany_text(&arguments))
-        })
-    }
-}
-
-unsafe extern "C" fn resolve_files(env: napi_env, info: napi_callback_info) -> napi_value {
-    unsafe {
-        guard(env, || {
-            let arguments = store::get_arguments::<4>(env, info)?
-                .into_iter()
-                .map(|argument| store::get_host(env, argument))
-                .collect::<Result<Vec<_>, _>>()?;
-            store::create_result(env, tla_next_host::check::resolve_files(&arguments))
-        })
-    }
 }
 
 unsafe extern "C" fn check_sources(env: napi_env, info: napi_callback_info) -> napi_value {
@@ -385,12 +325,9 @@ pub unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_va
     unsafe {
         guard(env, || {
             export(env, exports, c"abiVersion", abi_version)?;
-            export(env, exports, c"check", check::check_model)?;
             export(env, exports, c"parseModule", parse_module)?;
             export(env, exports, c"parseConfig", parse_config)?;
             export(env, exports, c"formatConfig", format_config)?;
-            export(env, exports, c"sanyText", sany_text)?;
-            export(env, exports, c"resolveFiles", resolve_files)?;
             export(env, exports, c"decide", decide)?;
             export(env, exports, c"prove", prove)?;
             export(env, exports, c"readToolbox", read_toolbox)?;

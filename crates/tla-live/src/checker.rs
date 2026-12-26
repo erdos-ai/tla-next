@@ -1592,14 +1592,18 @@ impl Checker {
     }
 
     fn first_violation(&self) -> (usize, Result<Option<Violation>, Declined>) {
-        self.first_violation_on(1)
+        self.first_violation_on(0..self.behaviors.len(), 1)
     }
 
-    /// The first cycle of a behavior and model in their order, each searched on one of up to
+    /// The first cycle of one of the behaviors and a model in their order, each searched on one of up to
     /// `threads` threads, those past one found left unsearched.
-    fn first_violation_on(&self, threads: usize) -> (usize, Result<Option<Violation>, Declined>) {
+    fn first_violation_on(
+        &self,
+        behaviors: std::ops::Range<usize>,
+        threads: usize,
+    ) -> (usize, Result<Option<Violation>, Declined>) {
         let view = self.view();
-        let jobs: Vec<(usize, usize)> = (0..self.behaviors.len())
+        let jobs: Vec<(usize, usize)> = behaviors
             .flat_map(|behavior| {
                 let models = self.solutions[self.behaviors[behavior].solution]
                     .models

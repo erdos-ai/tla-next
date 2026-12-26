@@ -1,6 +1,4 @@
 //! SANY's validation of a PlusCal algorithm against the checksums of its translation.
-//! `scripts/front-differential.ts pcal` holds it to `src/pcal/validate.ts` on every corpus module
-//! with an algorithm.
 
 use std::collections::BTreeSet;
 

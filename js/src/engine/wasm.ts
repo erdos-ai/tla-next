@@ -196,8 +196,6 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
           return;
         }
       },
-      tla_next_report: () => undefined,
-      tla_next_print: () => undefined,
     },
   };
   const use = (instance: WebAssembly.Instance) => {

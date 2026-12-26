@@ -15,6 +15,7 @@
 //! ([`CompileError::Decline`]).
 
 mod bridged;
+mod certain;
 mod debug;
 pub(crate) use bridged::IS_A_BAG_OF_LAZY_FUNCTION;
 pub(crate) mod builtins;
@@ -154,7 +155,7 @@ const SEARCH_SLOTS: [u32; 10] = [
     TRACE_SLOT,
 ];
 
-const MAXIMUM_MEMO_WIDTH: usize = 6;
+pub(crate) const MAXIMUM_MEMO_WIDTH: usize = 6;
 const WEIGHTY_NODES: u32 = 5;
 const MAXIMUM_EXPANSION: u32 = 2000;
 const TEXT_BUILTINS: [&str; 7] = [
@@ -1180,6 +1181,11 @@ pub struct Compiler<'a> {
     /// not initialize, where what reads the constructor reads none of them: each compiles to a
     /// value nothing reads (`with_null_substituted`).
     null_substituted: Vec<NodeId>,
+    /// The local names each expression reads wherever it is evaluated (`certain_locals`).
+    certain_locals: HashMap<NodeId, Rc<HashSet<TextId>>>,
+    /// The names bound once that take a few steps to compute (`is_cheap`,
+    /// `is_modest`).
+    cheap_bindings: HashSet<u32>,
     variable_extent: usize,
     at: TextId,
     depth: u32,
@@ -1390,6 +1396,8 @@ impl<'a> Compiler<'a> {
             enabled_depth: 0,
             silent_enabled_depth: 0,
             null_substituted: Vec::new(),
+            certain_locals: HashMap::new(),
+            cheap_bindings: HashSet::new(),
             variable_extent: ir.variables.len(),
             at: ir
                 .texts
@@ -2156,6 +2164,20 @@ impl<'a> Compiler<'a> {
     }
 
     fn cached(&mut self, compiled: Compiled) -> Compiled {
+        self.cached_reading(compiled, &HashSet::new())
+    }
+
+    /// Caches an expression compiled in a context, whose certain reads may then key it.
+    fn cached_at(&mut self, compiled: Compiled, node: NodeId, context: &Context) -> Compiled {
+        let certain = if compiled.footprint.through.is_some() {
+            self.names_read_for_certain(node, context)
+        } else {
+            HashSet::new()
+        };
+        self.cached_reading(compiled, &certain)
+    }
+
+    fn cached_reading(&mut self, compiled: Compiled, certain: &HashSet<u32>) -> Compiled {
         if matches!(compiled.shape, Shape::Constant(_)) {
             return compiled;
         }
@@ -2206,12 +2228,11 @@ impl<'a> Compiler<'a> {
                     .iter()
                     .map(|&slot| ThroughKey::Read(Key::Slot(slot))),
             )
-            .chain(
-                through
-                    .bindings
-                    .iter()
-                    .map(|binding| ThroughKey::Binding(binding.index)),
-            )
+            .chain(through.bindings.iter().map(|binding| {
+                let is_computed = certain.contains(&binding.index)
+                    || self.cheap_bindings.contains(&binding.index);
+                ThroughKey::Binding(binding.index, is_computed)
+            }))
             .collect();
         Compiled {
             is_costly: false,
@@ -2251,13 +2272,21 @@ impl<'a> Compiler<'a> {
         }
         let scope = argument_context(argument).scope;
         let is_key = !self.tells_its_reads(argument.expression, &scope, 0);
+        let own = argument_context(argument);
+        let is_cheap =
+            self.is_cheap(argument.expression, &own) || self.is_modest(argument.expression, &own);
         let is_read = compiled.is_hashed
-            || is_key && self.count_nodes(argument.expression, WEIGHTY_NODES) >= WEIGHTY_NODES;
+            || is_key
+                && (!is_cheap
+                    || self.count_nodes(argument.expression, WEIGHTY_NODES) >= WEIGHTY_NODES);
         if !is_key && !is_read {
             return compiled;
         }
         argument.is_bound.set(true);
         let index = self.program.bindings.len();
+        if is_cheap {
+            self.cheap_bindings.insert(index as u32);
+        }
         let keys = footprint_keys(&key_footprint);
         self.program.bindings.push(BoundName {
             keys: keys.clone().into(),
@@ -2570,7 +2599,7 @@ impl<'a> Compiler<'a> {
                     return self.decline_print("Print where TLC evaluates it otherwise");
                 }
                 let compiled = if compiled.is_costly || compiled.footprint.width() == 0 {
-                    self.cached(compiled)
+                    self.cached_at(compiled, node, &inner)
                 } else {
                     compiled
                 };
@@ -3022,16 +3051,10 @@ impl<'a> Compiler<'a> {
                 args.iter()
                     .all(|&argument| self.is_only_function_applied(argument, name, uses))
             }
-            kind => {
-                let filtered = match kind {
-                    NodeKind::SetFilter { bound, .. } => Some(bound.set),
-                    _ => None,
-                };
-                kind.children()
-                    .into_iter()
-                    .chain(filtered)
-                    .all(|child| self.is_only_function_applied(child, name, uses))
-            }
+            kind => kind
+                .children()
+                .into_iter()
+                .all(|child| self.is_only_function_applied(child, name, uses)),
         }
     }
 
@@ -3162,7 +3185,7 @@ impl<'a> Compiler<'a> {
                     return true;
                 }
             }
-            nodes.extend(self.evaluated_children(node));
+            nodes.extend(self.children(node));
         }
         false
     }
@@ -3239,7 +3262,7 @@ impl<'a> Compiler<'a> {
             _ => {}
         }
         let reaches = self
-            .evaluated_children(node)
+            .children(node)
             .into_iter()
             .any(|child| self.may_reach_startup_definition_within(child, context, seen, bound));
         bound.truncate(depth);
@@ -3282,7 +3305,7 @@ impl<'a> Compiler<'a> {
                     }
                     _ => {}
                 }
-                nodes.extend(self.evaluated_children(node));
+                nodes.extend(self.children(node));
             }
             if is_open && reaching.insert(definition) {
                 pending.push(definition);
@@ -3330,7 +3353,7 @@ impl<'a> Compiler<'a> {
         };
         named
             || self
-                .evaluated_children(node)
+                .children(node)
                 .into_iter()
                 .any(|child| self.may_change_again(child, seen))
     }
@@ -3357,17 +3380,9 @@ impl<'a> Compiler<'a> {
         };
         named
             || self
-                .evaluated_children(node)
+                .children(node)
                 .into_iter()
                 .any(|child| self.may_have_effect(child, seen))
-    }
-
-    fn evaluated_children(&self, node: NodeId) -> Vec<NodeId> {
-        let mut children = self.children(node);
-        if let NodeKind::SetFilter { bound, .. } = self.node(node).1 {
-            children.push(bound.set);
-        }
-        children
     }
 
     pub(crate) fn has_closed_startup_body(&self, index: Index) -> bool {
@@ -4142,12 +4157,6 @@ impl<'a> Compiler<'a> {
             }
             _ => true,
         };
-        if mode == Repeatability::ActionSplit
-            && let NodeKind::SetFilter { bound, .. } = kind
-            && !self.is_repeatable(bound.set, seen, mode)
-        {
-            return false;
-        }
         is_repeatable
             && kind
                 .children()
@@ -4913,13 +4922,7 @@ impl<'a> Compiler<'a> {
                 },
                 _ => kind.children(),
             },
-            _ => {
-                let mut children = kind.children();
-                if let NodeKind::SetFilter { bound, .. } = kind {
-                    children.push(bound.set);
-                }
-                children
-            }
+            _ => kind.children(),
         }
     }
 
@@ -5754,7 +5757,7 @@ impl<'a> Compiler<'a> {
         };
         named
             || self
-                .evaluated_children(node)
+                .children(node)
                 .into_iter()
                 .any(|child| self.may_have_effect_past_arguments(child, seen))
     }
@@ -6433,13 +6436,8 @@ impl<'a> Compiler<'a> {
             NodeKind::Subexpression(_) => 2,
             _ => 0,
         };
-        let filtered = match kind {
-            NodeKind::SetFilter { bound, .. } => Some(bound.set),
-            _ => None,
-        };
         kind.children()
             .into_iter()
-            .chain(filtered)
             .fold(own, |count, child| {
                 if count > 1 {
                     count
@@ -6479,13 +6477,8 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
-        let filtered = match kind {
-            NodeKind::SetFilter { bound, .. } => Some(bound.set),
-            _ => None,
-        };
         kind.children()
             .into_iter()
-            .chain(filtered)
             .any(|child| self.may_normalize_name(child, name))
     }
 
@@ -6595,10 +6588,6 @@ impl<'a> Compiler<'a> {
             | NodeKind::Subexpression(_)
             | NodeKind::Reference(_)
             | NodeKind::Definition(_) => !self.may_name(node, name),
-            NodeKind::SetFilter { bound, predicate } => {
-                self.names_only_eagerly(bound.set, name)
-                    && self.names_only_eagerly(*predicate, name)
-            }
             _ => kind
                 .children()
                 .into_iter()
@@ -7078,7 +7067,8 @@ impl<'a> Compiler<'a> {
                     !is_text_serialized,
                 )?;
                 let compiled = self.compile(definition.body, &callee)?;
-                let compiled = self.cached(Self::keep_once(&kept_once, compiled)?);
+                let compiled = Self::keep_once(&kept_once, compiled)?;
+                let compiled = self.cached_at(compiled, definition.body, &callee);
                 if is_text_serialized {
                     return self.compile_text_serialize(args, compiled, context);
                 }
@@ -7167,7 +7157,10 @@ impl<'a> Compiler<'a> {
                 self.wrap_compile(|compiler| compiler.compile_builtin(index, &operands, &callee))?
             }
         };
-        Ok(self.cached(compiled))
+        Ok(match operator.body {
+            OperatorBody::Node(body) => self.cached_at(compiled, body, &callee),
+            OperatorBody::Builtin(_) => self.cached(compiled),
+        })
     }
 
     // IOUtils's Serialize, which TLC but 1.7.4 overrides with `Json.textSerialize`, an
@@ -7873,7 +7866,7 @@ impl<'a> Compiler<'a> {
                     || matches!(kind, NodeKind::String(text) if self.is_run_key(*text));
             }
         }
-        for child in self.evaluated_children(id) {
+        for child in self.children(id) {
             self.find_reads(child, scope, is_seen, seen, found);
         }
     }
@@ -8326,7 +8319,6 @@ impl Compiler<'_> {
                 }
                 NodeKind::Subexpression(_) => return false,
                 NodeKind::Reference(target) => pending.push(*target),
-                NodeKind::SetFilter { bound, .. } => pending.push(bound.set),
                 _ => {}
             }
             pending.extend(kind.children());
@@ -8357,7 +8349,6 @@ impl Compiler<'_> {
                 }
                 NodeKind::Subexpression(_) => return true,
                 NodeKind::Reference(target) => pending.push(*target),
-                NodeKind::SetFilter { bound, .. } => pending.push(bound.set),
                 NodeKind::Apply { name, args }
                     if let Some((definition, position)) = own
                         && let Resolution::Definition(index) = name.resolution

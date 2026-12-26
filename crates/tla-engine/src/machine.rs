@@ -11,6 +11,7 @@ use tla_values::store::{EMPTY_SET, Extent, KIND_MODEL, Outcome, ShapeJoin};
 use tla_values::{Bail, Id, Store};
 
 use crate::compile::Lambda;
+use crate::compile::MAXIMUM_MEMO_WIDTH;
 use crate::compile::lazy::Lazy;
 use crate::memo::{EMPTY, EPOCH_KEYS, EpochCache, MemoTable, ReadEntry, ReadTable};
 use tla_values::random::JavaRandom;
@@ -190,16 +191,48 @@ pub(crate) struct BoundName {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThroughKey {
     Read(Key),
-    Binding(u32),
+    /// A name bound once, with whether to compute it where its value isn't known.
+    Binding(u32, bool),
 }
 
 const UNKEYED: Id = EMPTY - 1;
+
+/// The heights as one number, different for any others of as many names, or none where they are
+/// too high for one the store holds from its start.
+fn pack_heights(heights: impl Iterator<Item = u32> + Clone) -> Option<i64> {
+    let radix = match heights.clone().count() {
+        1 => 4096,
+        2 => 64,
+        3 => 16,
+        4 => 8,
+        _ => 5,
+    };
+    let mut heights = heights;
+    heights.try_fold(0, |packed, height| {
+        (height < radix).then(|| packed * i64::from(radix) + i64::from(height))
+    })
+}
+
+/// What stands in a key for a name left unread: any id every store holds, as the key also holds
+/// which names are (`order_key`).
+const UNREAD: Id = EMPTY_SET;
+
+/// The key of a table of the order an expression reads its names in: the values of those read, and
+/// which are left, as bits by their places. A name may have any value, `UNREAD` too.
+fn order_key(read: &[Id], unread: u32) -> [Id; MAXIMUM_MEMO_WIDTH + 1] {
+    let mut key = [UNREAD; MAXIMUM_MEMO_WIDTH + 1];
+    key[..read.len()].copy_from_slice(read);
+    key[read.len()] = unread;
+    key
+}
 
 #[derive(Clone)]
 pub(crate) struct BoundValue {
     read: [Id; BINDING_KEYS],
     value: Id,
     height: u32,
+    /// When the value was kept, counting the values kept of every name.
+    kept_at: u64,
 }
 
 impl Default for BoundValue {
@@ -208,6 +241,7 @@ impl Default for BoundValue {
             read: [EMPTY; BINDING_KEYS],
             value: EMPTY,
             height: 0,
+            kept_at: 0,
         }
     }
 }
@@ -348,13 +382,20 @@ pub struct Machine<'p> {
     epoch_count: u64,
     pub(crate) program: &'p Program,
     pub(crate) tables: Vec<MemoTable>,
+    /// The table beside each table keyed by names bound once that `lookup_deep` made, by the
+    /// position of the one in `tables`, or 0 where it made none.
+    deep_tables: Vec<usize>,
     read_tables: Vec<ReadTable>,
     /// The evaluation of a predicate, or of the actions from a state, that runs, and the one it
     /// is within, or `NO_EVALUATION`: TLC has kept no value from before it, but of a constant.
     evaluation: (Evaluation, Evaluation),
     evaluations: u64,
     pub(crate) epochs: Vec<EpochCache>,
+    /// The table beside each table keyed by names bound once that `read_in_order` made, by the
+    /// position of the one in `tables`, or 0 where it made none.
+    order_tables: Vec<usize>,
     bindings: Vec<BoundValue>,
+    kept_count: u64,
     pub(crate) onces: Vec<Id>,
     pub(crate) deep_onces: Vec<(Id, u32)>,
     pub(crate) rounds: Vec<u64>,
@@ -659,6 +700,7 @@ impl<'p> Machine<'p> {
                     }
                 })
                 .collect(),
+            deep_tables: Vec::new(),
             read_tables: (0..program.read_table_count)
                 .map(|_| ReadTable::default())
                 .collect(),
@@ -667,7 +709,9 @@ impl<'p> Machine<'p> {
             epochs: (0..program.epoch_count)
                 .map(|_| EpochCache::default())
                 .collect(),
+            order_tables: Vec::new(),
             bindings: vec![BoundValue::default(); program.bindings.len()],
+            kept_count: 0,
             onces: vec![EMPTY; program.once_count],
             deep_onces: vec![(EMPTY, 0); program.once_count],
             rounds: vec![u64::MAX; program.round_count],
@@ -961,10 +1005,12 @@ impl<'p> Machine<'p> {
         }
     }
 
-    pub(crate) fn fork(&self, store: Store) -> Option<Machine<'p>> {
-        if !self.lazy_functions.is_empty() {
-            return None;
-        }
+    pub(crate) fn keeps_lazy_functions(&self) -> bool {
+        !self.lazy_functions.is_empty()
+    }
+
+    /// A machine that starts where this one, which keeps no lazy functions, is.
+    pub(crate) fn fork(&self, store: Store) -> Machine<'p> {
         let mut fork = Machine::new(self.program, store);
         fork.locals.clone_from(&self.locals);
         fork.onces.clone_from(&self.onces);
@@ -979,7 +1025,7 @@ impl<'p> Machine<'p> {
         fork.tlc_caches.clone_from(&self.tlc_caches);
         fork.trace_epoch = self.trace_epoch;
         fork.trace_tuple = self.trace_tuple;
-        Some(fork)
+        fork
     }
 
     pub(crate) fn adopt_onces(&mut self, onces: &[Id], deep_onces: &[(Id, u32)]) {
@@ -1341,14 +1387,19 @@ impl<'p> Machine<'p> {
     }
 
     fn keep_binding(&mut self, index: usize, read: &[Id], value: Id, height: u32) {
+        self.kept_count += 1;
         let kept = &mut self.bindings[index];
+        kept.kept_at = self.kept_count;
         kept.read[..read.len()].copy_from_slice(read);
         kept.value = value;
         kept.height = height;
     }
 
+    // The value of a name bound once, to key an expression by, UNKEYED where it can't key one, or
+    // EMPTY where it isn't known. One the expression may leave unread isn't computed here unless
+    // it is cheap: it may cost more than the expression, or never end.
     #[inline(always)]
-    fn binding_key(&mut self, index: u32) -> Option<Id> {
+    fn binding_key(&mut self, index: u32, is_computed: bool) -> (Id, u32) {
         let program = self.program;
         let bound = &program.bindings[index as usize];
         let known = &self.bindings[index as usize];
@@ -1358,13 +1409,21 @@ impl<'p> Machine<'p> {
         }
         if is_known {
             let (value, height) = (known.value, known.height);
-            return (value != UNKEYED && height == 0 && !self.store.is_own(value)).then_some(value);
+            return if value != UNKEYED && self.store.is_own(value) {
+                (UNKEYED, 0)
+            } else {
+                (value, height)
+            };
         }
-        self.bind_key(index)
+        if is_computed {
+            self.bind_key(index)
+        } else {
+            (EMPTY, 0)
+        }
     }
 
     #[inline(never)]
-    fn bind_key(&mut self, index: u32) -> Option<Id> {
+    fn bind_key(&mut self, index: u32) -> (Id, u32) {
         let program = self.program;
         let bound = &program.bindings[index as usize];
         let width = bound.keys.len();
@@ -1390,12 +1449,16 @@ impl<'p> Machine<'p> {
         match value {
             Ok(value) if self.output.len() == output_at && !is_kept_lazy => {
                 self.keep_binding(index as usize, &read[..width], value, height);
-                (height == 0 && !self.store.is_own(value)).then_some(value)
+                if self.store.is_own(value) {
+                    (UNKEYED, 0)
+                } else {
+                    (value, height)
+                }
             }
             _ => {
                 self.output.truncate(output_at);
                 self.keep_binding(index as usize, &read[..width], UNKEYED, 0);
-                None
+                (UNKEYED, 0)
             }
         }
     }
@@ -1408,19 +1471,49 @@ impl<'p> Machine<'p> {
         inner: &Eval,
         plain: &Eval,
     ) -> Outcome<Id> {
-        if !self.tables[table].is_enabled() {
+        if !self.tables[table].is_enabled() || self.tables[table].is_resting() {
             return plain(self);
         }
         let mut read = [EMPTY; WIDTH];
-        for (place, &key) in read.iter_mut().zip(keys) {
-            *place = match key {
+        let mut heights = [0; WIDTH];
+        let mut is_deep = false;
+        let mut unread = 0;
+        for (place, &key) in keys.iter().enumerate() {
+            read[place] = match key {
                 ThroughKey::Read(key) => self.read_key(key),
-                ThroughKey::Binding(index) => match self.binding_key(index) {
-                    Some(value) => value,
-                    None => return plain(self),
-                },
+                ThroughKey::Binding(index, is_computed) => {
+                    match self.binding_key(index, is_computed) {
+                        (UNKEYED, _) => {
+                            self.tables[table].note_idle();
+                            return plain(self);
+                        }
+                        (EMPTY, _) => {
+                            unread |= 1 << place;
+                            UNREAD
+                        }
+                        (value, height) => {
+                            heights[place] = height;
+                            is_deep |= height != 0;
+                            value
+                        }
+                    }
+                }
             };
         }
+        if unread != 0 {
+            match self.read_in_order(table, keys, &mut read, &mut heights, unread) {
+                Some(0) => is_deep = heights.iter().any(|&height| height != 0),
+                Some(unread) => return self.evaluate_unread(table, keys, &mut read, unread, plain),
+                None => {
+                    self.tables[table].note_idle();
+                    return plain(self);
+                }
+            }
+        }
+        if is_deep {
+            return self.lookup_deep(table, keys, &read, &heights, inner, plain);
+        }
+        self.tables[table].note_keyed();
         let (known, height) = self.tables[table].find(&read);
         if known != EMPTY && height == 0 {
             if self.program.is_epoch_checked && inner(self)? != known {
@@ -1429,6 +1522,172 @@ impl<'p> Machine<'p> {
             return Ok(known);
         }
         self.lookup_further(table, &read, known, height, inner)
+    }
+
+    #[inline(always)]
+    fn deep_table(&mut self, table: usize, width: usize) -> usize {
+        match self.deep_tables.get(table) {
+            Some(&deep) if deep != 0 => deep,
+            _ => self.make_deep_table(table, width),
+        }
+    }
+
+    #[cold]
+    fn make_deep_table(&mut self, table: usize, width: usize) -> usize {
+        let deep = self.tables.len();
+        let mut made = MemoTable::deep(width + 1);
+        made.limit(self.tables[table].maximum());
+        self.tables.push(made);
+        self.deep_tables.resize(deep, 0);
+        self.deep_tables[table] = deep;
+        deep
+    }
+
+    /// Looks up an expression keyed by names some of whose evaluations made recursive calls. How
+    /// deep its own evaluation goes then follows from how deep theirs went too, so a table beside
+    /// its own, made where one is first read, keys it by those heights as well.
+    #[inline(never)]
+    fn lookup_deep(
+        &mut self,
+        table: usize,
+        keys: &[ThroughKey],
+        read: &[Id],
+        heights: &[u32],
+        inner: &Eval,
+        plain: &Eval,
+    ) -> Outcome<Id> {
+        let width = keys.len();
+        if width == MAXIMUM_MEMO_WIDTH {
+            self.tables[table].note_idle();
+            return plain(self);
+        }
+        let deep = self.deep_table(table, width);
+        if !self.tables[deep].is_enabled() {
+            self.tables[table].note_idle();
+            return plain(self);
+        }
+        let bound = keys
+            .iter()
+            .zip(heights)
+            .filter(|(key, _)| matches!(key, ThroughKey::Binding(..)))
+            .map(|(_, &height)| height);
+        let Some(packed) = pack_heights(bound) else {
+            self.tables[table].note_idle();
+            return plain(self);
+        };
+        self.tables[table].note_keyed();
+        let mut whole = [EMPTY; MAXIMUM_MEMO_WIDTH];
+        whole[..width].copy_from_slice(read);
+        whole[width] = self.store.int(packed)?;
+        let whole = &whole[..=width];
+        let (known, height) = self.tables[deep].find(whole);
+        if known != EMPTY && self.program.is_epoch_checked && inner(self)? != known {
+            panic!("a memo table keyed by names bound once hit a stale value");
+        }
+        self.lookup_further(deep, whole, known, height, inner)
+    }
+
+    #[inline(always)]
+    fn order_table(&mut self, table: usize, width: usize) -> usize {
+        match self.order_tables.get(table) {
+            Some(&order) if order != 0 => order,
+            _ => self.make_order_table(table, width),
+        }
+    }
+
+    #[cold]
+    fn make_order_table(&mut self, table: usize, width: usize) -> usize {
+        let order = self.tables.len();
+        let mut made = MemoTable::new(width + 1);
+        made.limit(self.tables[table].maximum());
+        self.tables.push(made);
+        self.order_tables.resize(order, 0);
+        self.order_tables[table] = order;
+        order
+    }
+
+    /// Computes the names an expression may leave unread that it did read, given the values of the
+    /// names computed before them, where it was last evaluated: it would compute them here too.
+    /// Returns which are left, as bits by their places in the key, or nothing where one can't key
+    /// the expression.
+    #[inline(never)]
+    fn read_in_order(
+        &mut self,
+        table: usize,
+        keys: &[ThroughKey],
+        read: &mut [Id],
+        heights: &mut [u32],
+        mut unread: u32,
+    ) -> Option<u32> {
+        let order = self.order_table(table, keys.len());
+        while unread != 0 {
+            if !self.tables[order].is_enabled() {
+                return None;
+            }
+            let key = order_key(read, unread);
+            let (next, _) = self.tables[order].find(&key[..=read.len()]);
+            if next == EMPTY {
+                self.tables[order].uncount_miss();
+                break;
+            }
+            let place = next as usize;
+            let ThroughKey::Binding(index, _) = keys[place] else {
+                unreachable!("only a name bound once is left unread");
+            };
+            (read[place], heights[place]) = match self.binding_key(index, true) {
+                (UNKEYED, _) => return None,
+                known => known,
+            };
+            unread &= !(1 << place);
+        }
+        Some(unread)
+    }
+
+    /// Evaluates an expression and keeps which of its unread names it computed, in order. It may
+    /// have read one it didn't compute, out of a table keyed by what the name reads, so it is
+    /// never kept as one that leaves a name unread.
+    #[inline(never)]
+    fn evaluate_unread(
+        &mut self,
+        table: usize,
+        keys: &[ThroughKey],
+        read: &mut [Id],
+        mut unread: u32,
+        plain: &Eval,
+    ) -> Outcome<Id> {
+        let kept_before = self.kept_count;
+        let result = plain(self)?;
+        if self.kept_count == kept_before {
+            return Ok(result);
+        }
+        let order = self.order_table(table, keys.len());
+        let mut after = kept_before;
+        while let Some((kept_at, place, value)) = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(place, &key)| match key {
+                ThroughKey::Binding(index, _) if unread & 1 << place != 0 => {
+                    let (value, _) = self.binding_key(index, false);
+                    let kept_at = self.bindings[index as usize].kept_at;
+                    (value != EMPTY && kept_at > after).then_some((kept_at, place, value))
+                }
+                _ => None,
+            })
+            .min()
+        {
+            let key = order_key(read, unread);
+            let key = &key[..=read.len()];
+            if self.tables[order].find(key).0 == EMPTY {
+                self.tables[order].set(key, place as u32);
+            }
+            if value == UNKEYED {
+                break;
+            }
+            read[place] = value;
+            unread &= !(1 << place);
+            after = kept_at;
+        }
+        Ok(result)
     }
 
     pub(crate) fn epoch_lookup(
@@ -1978,6 +2237,128 @@ mod tests {
             machine.tlc_caches.get(&(1, hash)),
             Some(&tla_values::store::TRUE)
         );
+    }
+
+    #[test]
+    fn packs_the_heights_of_names_apart() {
+        for (count, radix) in [(1, 4096), (2, 64), (3, 16), (4, 8), (5, 5)] {
+            let mut packed = std::collections::HashSet::new();
+            let total = u32::pow(radix, count);
+            for number in 0..total {
+                let heights = (0..count).map(|place| number / radix.pow(place) % radix);
+                let word = pack_heights(heights).expect("a number for heights this low");
+                assert!((0..=4096).contains(&word) && packed.insert(word));
+            }
+            let high = (0..count).map(|place| if place == 0 { radix } else { 0 });
+            assert_eq!(pack_heights(high), None);
+        }
+    }
+
+    // Two names, each the number the state's variable gives with as many nested calls as the
+    // other half of the state says, and an expression that reads the second only where the first
+    // is even, one call deeper than itself.
+    #[test]
+    fn tables_keyed_by_names_that_recursed_answer_as_an_evaluation_does() {
+        use std::sync::atomic::AtomicUsize;
+
+        fn nest(machine: &mut Machine<'_>, calls: u32, value: Id) -> Outcome<Id> {
+            if calls == 0 {
+                return Ok(value);
+            }
+            let mut result = Ok(value);
+            machine.nested(|machine| {
+                result = nest(machine, calls - 1, value);
+                result.map(|_| ())
+            })?;
+            result
+        }
+        fn number(machine: &Machine<'_>, variable: usize) -> i64 {
+            i64::from(machine.store.int_of(machine.cur[variable]))
+        }
+
+        let evaluations = Arc::new(AtomicUsize::new(0));
+        let name = |variable: usize| BoundName {
+            keys: [variable, variable + 1]
+                .map(|variable| Key::Current(variable as u32))
+                .into(),
+            inner: Arc::new(move |machine: &mut Machine<'_>| {
+                let calls = number(machine, variable + 1) as u32;
+                let value = machine.cur[variable];
+                nest(machine, calls, value)
+            }),
+        };
+        let read = |machine: &mut Machine<'_>, index: usize| {
+            let program = machine.program;
+            let bound = &program.bindings[index];
+            let keys: [Key; 2] = [bound.keys[0], bound.keys[1]];
+            machine.binding(index, &keys, &bound.inner)
+        };
+        let counted = Arc::clone(&evaluations);
+        let inner: Eval = Arc::new(move |machine: &mut Machine<'_>| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            let first = read(machine, 0)?;
+            let first = i64::from(machine.store.int_of(first));
+            if first % 2 != 0 {
+                return machine.store.int(first);
+            }
+            let mut second = Ok(EMPTY);
+            machine.nested(|machine| {
+                second = read(machine, 1);
+                second.map(|_| ())
+            })?;
+            let second = i64::from(machine.store.int_of(second?));
+            machine.store.int(first * 10 + second)
+        });
+        let program = Program {
+            width: 4,
+            memo_tables: vec![(2, false)],
+            bindings: vec![name(0), name(2)],
+            ..Program::default()
+        };
+        let mut machines = [0, 1].map(|_| {
+            let mut store = Store::new();
+            store.reset(std::iter::empty::<&[u16]>());
+            Machine::new(&program, store)
+        });
+        let keys = [ThroughKey::Binding(0, true), ThroughKey::Binding(1, true)];
+        let mut random = JavaRandom::seeded(7);
+        let mut below = |bound: i32| i64::from(random.next_int(bound));
+        let mut failures = 0;
+        let mut spent = [0; 2];
+        for _ in 0..4_000 {
+            let heights = [0, 1, 2, 5, 63, 64, 2_990, 2_999, 3_000];
+            let state = [
+                below(4),
+                heights[below(9) as usize],
+                below(3),
+                heights[below(9) as usize],
+            ];
+            let depth = [0, 0, 1, 9, 2_998][below(5) as usize];
+            let answers: Vec<_> = machines
+                .iter_mut()
+                .enumerate()
+                .map(|(index, machine)| {
+                    let state = state.map(|value| machine.store.int(value).expect("a number"));
+                    machine.set_current(&state, 1);
+                    machine.depth = depth;
+                    machine.reach = depth;
+                    let before = evaluations.load(Ordering::Relaxed);
+                    let result = if index == 0 {
+                        machine.lookup_through(0, &keys, &inner, &inner)
+                    } else {
+                        inner(machine)
+                    };
+                    spent[index] += evaluations.load(Ordering::Relaxed) - before;
+                    let reach = result.is_ok().then_some(machine.reach);
+                    let value = result.map(|value| machine.store.int_of(value));
+                    (value.map_err(|bail| bail.0), reach)
+                })
+                .collect();
+            assert_eq!(answers[0], answers[1], "{state:?} at {depth}");
+            failures += usize::from(answers[0].0.is_err());
+        }
+        assert!((100..3_900).contains(&failures), "{failures}");
+        assert!(spent[0] * 10 < spent[1] * 9, "{spent:?}");
     }
 
     #[test]

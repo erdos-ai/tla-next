@@ -1,5 +1,4 @@
-//! SANY's level checks on small specs. `scripts/front-differential.ts levels` holds the Rust checks
-//! to the TypeScript ones on every corpus module.
+//! SANY's level checks on small specs.
 
 use tla_front::TlcVersion;
 use tla_front::config::parse_config;

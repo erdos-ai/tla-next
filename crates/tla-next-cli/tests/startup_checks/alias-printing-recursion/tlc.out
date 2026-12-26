@@ -1,0 +1,48 @@
+exit 12
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module M
+Linting of module M
+Computing initial states...
+Error: Invariant Low is violated.
+Error: The behavior up to this point is:
+<<"told", 0>>
+<<"told", 0>>
+State 1: <Initial predicate>
+/\ at = 0
+/\ told = TRUE
+/\ quiet = 1
+
+<<"told", 1>>
+<<"told", 1>>
+State 2: <Next line 9, col 9 to line 9, col 20 of module M>
+/\ at = 1
+/\ told = TRUE
+/\ quiet = 4
+
+<<"told", 2>>
+<<"told", 2>>
+State 3: <Next line 9, col 9 to line 9, col 20 of module M>
+/\ at = 2
+/\ told = TRUE
+/\ quiet = 9
+
+<<"told", 3>>
+<<"told", 3>>
+State 4: <Next line 9, col 9 to line 9, col 20 of module M>
+/\ at = 3
+/\ told = TRUE
+/\ quiet = 16
+
+<<"told", 0>>
+<<"told", 0>>
+<<"told", 1>>
+<<"told", 1>>
+<<"told", 2>>
+<<"told", 2>>
+<<"told", 3>>
+<<"told", 3>>
+4 states generated, 4 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 4.

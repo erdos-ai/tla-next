@@ -57,10 +57,6 @@ impl Typ {
         }
     }
 
-    pub fn is_fun(&self) -> bool {
-        matches!(&**self, TypNode::Type { name, .. } if &**name == "fun")
-    }
-
     /// The domain and range of a function type.
     pub fn dest_fun(&self) -> Option<(&Typ, &Typ)> {
         match &**self {

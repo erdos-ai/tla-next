@@ -4,7 +4,6 @@ use crate::ast::{
     Bound, BoundPattern, Declaration, Definition, DefinitionKind, ExceptPathStep, Expr,
     ExpressionKind, Instance, Location, Name, OperatorParam, Position, Quantifier,
 };
-use crate::lexer::TokenKind;
 use crate::sany::nodes::{Decimal, DefKind, Label, LetIn, NodeId, NodeKind, SanyLocation};
 use crate::sany::source::{
     TokenSpan, find_name_tokens, find_token, get_expression_span, get_parenthesized_span,
@@ -315,7 +314,7 @@ impl ModuleGenerator<'_> {
             .iter()
             .enumerate()
             .skip(start)
-            .find(|(_, token)| &*token.text == name && token.kind != TokenKind::String)
+            .find(|(_, token)| &*token.text == name)
             .map_or(start, |(index, _)| index)
     }
 
