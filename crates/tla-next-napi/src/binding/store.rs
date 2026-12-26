@@ -1,14 +1,10 @@
-//! Test hooks into the native store, for `src/engine/native-store.ts`, which gives the store's
-//! tests and the value oracle the TypeScript store's functions over this one. The process has one
+//! Test hooks into the native store, for the value oracle, `scripts/value-oracle.ts`. The process has one
 //! store, which each call runs on a thread with a stack for deeply nested values. A call costs what an
 //! N-API call costs, which tests don't mind; the engine never crosses per value.
 //!
 //! - `storePerform(name, args)` runs an operation as a store trace names it, with ids as numbers,
 //!   texts as strings and lists as arrays or Int32Arrays, and returns its number, boolean or
 //!   null, or the reason the store stopped as a string;
-//! - `storeDecode(words, strings, width, count, ids)` interns states in `transfer.ts`'s encoding
-//!   into `ids`, an Int32Array, as `fromValue` does, and returns null or the reason it stopped;
-//! - `storeEncode(states, width)` writes states in that encoding, as `{ words, strings, count }`;
 //! - `storeFingerprints(states, width, order, parents, isReference, fingerprints)` writes TLC's
 //!   fingerprints of the states into a BigInt64Array, and `storeResetFingerprints()` forgets
 //!   every value's.
@@ -18,7 +14,6 @@ use std::ptr::null_mut;
 
 use tla_next_host::hooks::{self, HookResult};
 use tla_next_host::value::HostValue;
-use tla_values::transfer::EncodedStates;
 
 use super::{
     Thrown, export, guard, napi_callback_info, napi_create_object, napi_env, napi_get_cb_info,
@@ -208,15 +203,6 @@ pub(super) unsafe fn get_int32s<'a>(
         .ok_or_else(|| wrong(format!("{what} must be an Int32Array")))
 }
 
-unsafe fn get_texts(env: napi_env, value: napi_value, what: &str) -> Result<Vec<Vec<u16>>, Thrown> {
-    let elements = unsafe { get_elements(env, value) }?
-        .ok_or_else(|| wrong(format!("{what} must be an array of strings")))?;
-    elements
-        .into_iter()
-        .map(|element| unsafe { get_text(env, element) })
-        .collect()
-}
-
 pub(super) unsafe fn create_null(env: napi_env) -> Result<napi_value, Thrown> {
     let mut result = null_mut();
     status(unsafe { napi_get_null(env, &mut result) })?;
@@ -352,39 +338,6 @@ unsafe extern "C" fn store_perform(env: napi_env, info: napi_callback_info) -> n
     }
 }
 
-unsafe extern "C" fn store_decode(env: napi_env, info: napi_callback_info) -> napi_value {
-    unsafe {
-        guard(env, || {
-            let [words, strings, width, count, ids] = get_arguments::<5>(env, info)?;
-            let encoded = EncodedStates {
-                words: get_int32s(env, words, "words")?.to_vec(),
-                strings: get_texts(env, strings, "strings")?,
-                count: get_index(env, count, "count")? as u32,
-            };
-            let width = get_index(env, width, "width")?;
-            let ids = get_int32s(env, ids, "ids")?;
-            match hooks::store_decode(encoded, width, ids.len()).map_err(wrong)? {
-                HostValue::Int32s(decoded) => {
-                    ids[..decoded.len()].copy_from_slice(&decoded);
-                    create_null(env)
-                }
-                bail => create_host(env, &bail),
-            }
-        })
-    }
-}
-
-unsafe extern "C" fn store_encode(env: napi_env, info: napi_callback_info) -> napi_value {
-    unsafe {
-        guard(env, || {
-            let [states, width] = get_arguments::<2>(env, info)?;
-            let words = get_int32s(env, states, "states")?.to_vec();
-            let width = get_index(env, width, "width")?;
-            create_result(env, hooks::store_encode(words, width))
-        })
-    }
-}
-
 unsafe extern "C" fn store_fingerprints(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -434,10 +387,8 @@ unsafe extern "C" fn store_reset_fingerprints(
 }
 
 pub(super) unsafe fn export_hooks(env: napi_env, exports: napi_value) -> Result<(), Thrown> {
-    let hooks: [(&CStr, super::napi_callback); 5] = [
+    let hooks: [(&CStr, super::napi_callback); 3] = [
         (c"storePerform", store_perform),
-        (c"storeDecode", store_decode),
-        (c"storeEncode", store_encode),
         (c"storeFingerprints", store_fingerprints),
         (c"storeResetFingerprints", store_reset_fingerprints),
     ];

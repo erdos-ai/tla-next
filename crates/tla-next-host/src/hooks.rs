@@ -1,5 +1,4 @@
-//! Test hooks into the native store, for `src/engine/native-store.ts`, which gives the store's
-//! tests and the value oracle the TypeScript store's functions over this one. The process has one
+//! Test hooks into the native store, for the value oracle, `scripts/value-oracle.ts`. The process has one
 //! store, which each call runs on a thread with a stack for deeply nested values, or in place in
 //! WebAssembly. A call costs what crossing into the engine costs, which tests don't mind; the
 //! engine never crosses per value.
@@ -7,9 +6,6 @@
 //! - `storePerform(name, args)` runs an operation as a store trace names it, with ids as numbers,
 //!   texts as strings and lists as arrays or Int32Arrays, and returns its number, boolean or
 //!   null, or the reason the store stopped as a string;
-//! - `storeDecode(words, strings, width, count, ids)` interns states in `transfer.ts`'s encoding
-//!   into `ids`, an Int32Array, as `fromValue` does, and returns null or the reason it stopped;
-//! - `storeEncode(states, width)` writes states in that encoding, as `{ words, strings, count }`;
 //! - `storeFingerprints(states, width, order, parents, isReference, fingerprints)` writes TLC's
 //!   fingerprints of the states into a BigInt64Array, and `storeResetFingerprints()` forgets
 //!   every value's.
@@ -19,7 +15,6 @@
 //! the array's new elements for the binding to copy.
 
 use tla_values::trace::{Answer, Argument, Failure, perform};
-use tla_values::transfer::{DecodeError, EncodedStates, StateEncoder, decode_states};
 use tla_values::{Id, Store};
 
 use crate::value::HostValue;
@@ -143,21 +138,6 @@ pub fn store_perform(name: String, arguments: Vec<Argument>) -> HookResult {
     }
 }
 
-/// `storeDecode(words, strings, width, count, ids)`: the ids for `ids`, or the reason the store
-/// stopped. `ids_length` is the length of `ids`.
-pub fn store_decode(encoded: EncodedStates, width: usize, ids_length: usize) -> HookResult {
-    if ids_length < width * encoded.count as usize {
-        return Err("ids must hold every value of every state".into());
-    }
-    match with_store(move |store, _| decode_states(store, &encoded, width)) {
-        Ok(decoded) => Ok(HostValue::Int32s(
-            decoded.into_iter().map(|id| id as i32).collect(),
-        )),
-        Err(DecodeError::Bail(bail)) => Ok(HostValue::text(bail.0)),
-        Err(DecodeError::Malformed(error)) => Err(format!("storeDecode: {error}")),
-    }
-}
-
 fn get_states(store: &Store, words: &[i32], width: usize) -> Result<Vec<Id>, String> {
     if width == 0 || !words.len().is_multiple_of(width) {
         return Err("states must be whole states of a width above 0".into());
@@ -169,24 +149,6 @@ fn get_states(store: &Store, words: &[i32], width: usize) -> Result<Vec<Id>, Str
             _ => Err(format!("{word} is no value's id")),
         })
         .collect()
-}
-
-pub fn store_encode(words: Vec<i32>, width: usize) -> HookResult {
-    let encoded = with_store(move |store, _| {
-        let states = get_states(store, &words, width)?;
-        let mut encoder = StateEncoder::new();
-        for state in states.chunks_exact(width) {
-            encoder
-                .encode(store, state)
-                .map_err(|bail| bail.0.to_owned())?;
-        }
-        Ok::<_, String>(encoder.finish())
-    })?;
-    Ok(HostValue::Object(vec![
-        ("words", HostValue::Int32s(encoded.words)),
-        ("strings", HostValue::texts(&encoded.strings)),
-        ("count", HostValue::Number(f64::from(encoded.count))),
-    ]))
 }
 
 /// `storeFingerprints(states, width, order, parents, isReference, fingerprints)`: the

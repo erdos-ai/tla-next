@@ -908,6 +908,17 @@ fn reports_a_def_entry_with_arguments_after_two_or_three_prefix_elements() {
     assert!(report.is_failed && !report.is_aborted);
 }
 
+// SANY names a prefix operator parameter written `~ _` by its image, which the front end doesn't
+// follow.
+#[test]
+fn declines_a_prefix_operator_parameter() {
+    let report = get_report(
+        "prefix-parameter",
+        "---- MODULE Main ----\nop(~ _) == 1\n====\n",
+    );
+    assert!(matches!(report, Err(FrontError::NotYet(_))));
+}
+
 #[test]
 fn lists_the_constants_the_root_module_declares_and_extends() {
     let files = [

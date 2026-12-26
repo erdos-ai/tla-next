@@ -1,16 +1,8 @@
+use tla_next_host::ABI_VERSION;
 use tla_next_host::hooks::{self, HookResult};
-use tla_next_host::outcome::{EventCall, get_event_call, get_outcome, get_settings};
 use tla_next_host::value::HostValue;
-use tla_next_host::{ABI_VERSION, check_on_thread};
-use tla_values::transfer::EncodedStates;
 
 use crate::encoding::{decode, encode};
-
-#[link(wasm_import_module = "env")]
-unsafe extern "C" {
-    fn tla_next_report(kind: f64, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64);
-    fn tla_next_print(pointer: *const u8, length: usize);
-}
 
 const RESULT: u8 = 0;
 const TYPE_ERROR: u8 = 1;
@@ -94,45 +86,9 @@ fn get_text(value: HostValue, what: &str) -> Result<Vec<u16>, String> {
     }
 }
 
-/// `check(ir, settings, stateLog)`, which calls the imports as the search reports.
-///
 /// # Safety
 ///
 /// The arguments are a buffer from `tla_next_alloc` of that length.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tla_next_check(pointer: *mut u8, length: usize) -> *mut u8 {
-    unsafe {
-        call(pointer, length, |arguments| {
-            let [ir, settings, state_log] = get(arguments);
-            let HostValue::Uint8s(ir) = ir else {
-                return Err("check takes the engine IR as a Uint8Array".into());
-            };
-            let words = get_int32s(settings, "the settings")?;
-            let state_log = get_text(state_log, "the state log")?;
-            let mut settings = get_settings(&words, String::from_utf16_lossy(&state_log))?;
-            settings.threads = 1;
-            let outcome = check_on_thread(&ir, &settings, |event| match get_event_call(event) {
-                EventCall::Report([kind, a, b, c, d, e, f]) => {
-                    tla_next_report(kind, a, b, c, d, e, f)
-                }
-                EventCall::Print(width, values) => {
-                    let mut out = Vec::new();
-                    let printed = HostValue::Array(vec![
-                        HostValue::Number(width),
-                        HostValue::Int32s(values.words),
-                        HostValue::texts(&values.strings),
-                    ]);
-                    encode(&printed, &mut out);
-                    tla_next_print(out.as_ptr(), out.len());
-                }
-            });
-            Ok(get_outcome(&outcome))
-        })
-    }
-}
-
-/// # Safety
-/// As for `tla_next_check`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tla_next_parse_module(pointer: *mut u8, length: usize) -> *mut u8 {
     unsafe {
@@ -143,7 +99,7 @@ pub unsafe extern "C" fn tla_next_parse_module(pointer: *mut u8, length: usize) 
 }
 
 /// # Safety
-/// As for `tla_next_check`.
+/// As for `tla_next_parse_module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tla_next_parse_config(pointer: *mut u8, length: usize) -> *mut u8 {
     unsafe {
@@ -154,7 +110,7 @@ pub unsafe extern "C" fn tla_next_parse_config(pointer: *mut u8, length: usize) 
 }
 
 /// # Safety
-/// As for `tla_next_check`.
+/// As for `tla_next_parse_module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tla_next_format_config(pointer: *mut u8, length: usize) -> *mut u8 {
     unsafe {
@@ -164,40 +120,11 @@ pub unsafe extern "C" fn tla_next_format_config(pointer: *mut u8, length: usize)
     }
 }
 
-/// `sanyText(root, source, fileName, version, rootExtendees, known)`, as tla-next-host's `sany`
-/// describes it.
-///
-/// # Safety
-///
-/// As for `tla_next_check`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tla_next_sany_text(pointer: *mut u8, length: usize) -> *mut u8 {
-    unsafe {
-        call(pointer, length, |arguments| {
-            tla_next_host::sany::sany_text(&get::<6>(arguments))
-        })
-    }
-}
-
-/// `resolveFiles(args, given, request, known)`, as tla-next-host's `check` describes it.
-///
-/// # Safety
-///
-/// As for `tla_next_check`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tla_next_resolve_files(pointer: *mut u8, length: usize) -> *mut u8 {
-    unsafe {
-        call(pointer, length, |arguments| {
-            tla_next_host::check::resolve_files(&get::<4>(arguments))
-        })
-    }
-}
-
 /// `checkSources(args, known, machine)`, as tla-next-host's `check` describes it.
 ///
 /// # Safety
 ///
-/// As for `tla_next_check`.
+/// As for `tla_next_parse_module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tla_next_check_sources(pointer: *mut u8, length: usize) -> *mut u8 {
     unsafe {
@@ -212,7 +139,7 @@ pub unsafe extern "C" fn tla_next_check_sources(pointer: *mut u8, length: usize)
 ///
 /// # Safety
 ///
-/// As for `tla_next_check`.
+/// As for `tla_next_parse_module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tla_next_decide(pointer: *mut u8, length: usize) -> *mut u8 {
     unsafe {
@@ -226,7 +153,7 @@ pub unsafe extern "C" fn tla_next_decide(pointer: *mut u8, length: usize) -> *mu
 ///
 /// # Safety
 ///
-/// As for `tla_next_check`.
+/// As for `tla_next_parse_module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tla_next_prove(pointer: *mut u8, length: usize) -> *mut u8 {
     unsafe {
@@ -238,7 +165,7 @@ pub unsafe extern "C" fn tla_next_prove(pointer: *mut u8, length: usize) -> *mut
 
 /// # Safety
 ///
-/// As for `tla_next_check`.
+/// As for `tla_next_parse_module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tla_next_read_toolbox(pointer: *mut u8, length: usize) -> *mut u8 {
     unsafe {
@@ -253,7 +180,7 @@ pub unsafe extern "C" fn tla_next_read_toolbox(pointer: *mut u8, length: usize) 
 ///
 /// # Safety
 ///
-/// As for `tla_next_check`.
+/// As for `tla_next_parse_module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tla_next_obligations(pointer: *mut u8, length: usize) -> *mut u8 {
     unsafe {
@@ -267,7 +194,7 @@ pub unsafe extern "C" fn tla_next_obligations(pointer: *mut u8, length: usize) -
 ///
 /// # Safety
 ///
-/// As for `tla_next_check`.
+/// As for `tla_next_parse_module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tla_next_fingerprint(pointer: *mut u8, length: usize) -> *mut u8 {
     unsafe {
@@ -281,7 +208,7 @@ pub unsafe extern "C" fn tla_next_fingerprint(pointer: *mut u8, length: usize) -
 ///
 /// # Safety
 ///
-/// As for `tla_next_check`.
+/// As for `tla_next_parse_module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tla_next_store_perform(pointer: *mut u8, length: usize) -> *mut u8 {
     unsafe {
@@ -300,55 +227,12 @@ pub unsafe extern "C" fn tla_next_store_perform(pointer: *mut u8, length: usize)
     }
 }
 
-/// `storeDecode(words, strings, width, count, ids)`, which returns the ids rather than write them.
-///
-/// # Safety
-///
-/// As for `tla_next_check`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tla_next_store_decode(pointer: *mut u8, length: usize) -> *mut u8 {
-    unsafe {
-        call(pointer, length, |arguments| {
-            let [words, strings, width, count, ids] = get(arguments);
-            let HostValue::Array(strings) = strings else {
-                return Err("strings must be an array of strings".into());
-            };
-            let encoded = EncodedStates {
-                words: get_int32s(words, "words")?,
-                strings: strings
-                    .into_iter()
-                    .map(|text| get_text(text, "each of strings"))
-                    .collect::<Result<_, _>>()?,
-                count: get_index(&count, "count")? as u32,
-            };
-            let width = get_index(&width, "width")?;
-            let ids = get_int32s(ids, "ids")?;
-            hooks::store_decode(encoded, width, ids.len())
-        })
-    }
-}
-
-/// `storeEncode(states, width)`.
-///
-/// # Safety
-///
-/// As for `tla_next_check`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tla_next_store_encode(pointer: *mut u8, length: usize) -> *mut u8 {
-    unsafe {
-        call(pointer, length, |arguments| {
-            let [states, width] = get(arguments);
-            hooks::store_encode(get_int32s(states, "states")?, get_index(&width, "width")?)
-        })
-    }
-}
-
 /// `storeFingerprints(states, width, order, parents, isReference, fingerprints)`, which returns
 /// the fingerprints rather than write them.
 ///
 /// # Safety
 ///
-/// As for `tla_next_check`.
+/// As for `tla_next_parse_module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tla_next_store_fingerprints(pointer: *mut u8, length: usize) -> *mut u8 {
     unsafe {
@@ -377,7 +261,7 @@ pub unsafe extern "C" fn tla_next_store_fingerprints(pointer: *mut u8, length: u
 ///
 /// # Safety
 ///
-/// As for `tla_next_check`.
+/// As for `tla_next_parse_module`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tla_next_store_reset_fingerprints(
     pointer: *mut u8,
