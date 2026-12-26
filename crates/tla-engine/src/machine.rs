@@ -1475,10 +1475,7 @@ impl<'p> Machine<'p> {
         if unread != 0 {
             match self.read_in_order(table, keys, &mut read, unread) {
                 Some(0) => {}
-                Some(unread) => {
-                    self.tables[table].note_idle();
-                    return self.evaluate_unread(table, keys, &mut read, unread, plain);
-                }
+                Some(unread) => return self.evaluate_unread(table, keys, &mut read, unread, plain),
                 None => {
                     self.tables[table].note_idle();
                     return plain(self);
@@ -1535,6 +1532,7 @@ impl<'p> Machine<'p> {
             let key = order_key(read, unread);
             let (next, _) = self.tables[order].find(&key[..=read.len()]);
             if next == EMPTY {
+                self.tables[order].uncount_miss();
                 break;
             }
             let place = next as usize;

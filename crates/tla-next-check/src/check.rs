@@ -7650,6 +7650,26 @@ IsSimpleCycle(S, r) ==
     }
 
     #[test]
+    fn keys_an_expression_by_a_name_it_seldom_reads() {
+        // Evaluating V takes 90 calls no table keeps in one of every `period` states, and none in
+        // the others. b has three values.
+        for (period, count, evaluations) in [(6, 66, 10_000), (200, 200, 1_000)] {
+            let ir = lower(
+                "Seldom",
+                &format!(
+                    "---- MODULE Seldom ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nV == LET b == Cardinality({{Q \\in SUBSET (1..3) : Cardinality(Q) > (x + y) % 3}})\n     IN IF z % {period} # 0 THEN 0 ELSE Cardinality({{k \\in 1..3 : Long(30, k, b, k, k, k, k) > 2}})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 61 /\\ z' = (z + 1) % {count}\nInv == V < 8\n====\n"
+                ),
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            );
+            let settings = Settings {
+                test_evaluations: Some(evaluations),
+                ..Settings::default()
+            };
+            get_found(&ir, &settings);
+        }
+    }
+
+    #[test]
     fn keys_an_expression_by_a_name_that_is_the_empty_set() {
         // Evaluating V takes 90 calls no table keeps, in each of 1,515 states. p is always empty,
         // and b has two values.
