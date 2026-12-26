@@ -1603,11 +1603,10 @@ impl Scalar {
     }
 }
 
-/// The scalar an application gave, how many closures evaluating it made, and how deep it went.
+/// The scalar an application gave and how deep it went.
 #[derive(Clone)]
 struct Applied {
     value: Scalar,
-    captures: u64,
     reach: Reach,
 }
 
@@ -1617,6 +1616,7 @@ struct Applied {
 struct Trail {
     effects: Effects,
     reads: u64,
+    captures: u64,
     varying_tlc_gets: u64,
     lazy_print_count: u64,
     counts: [usize; 9],
@@ -12416,6 +12416,7 @@ impl<'ir> Evaluator<'ir> {
         Trail {
             effects: self.lazy_effects(),
             reads: self.reads,
+            captures: self.captures,
             varying_tlc_gets: self.varying_tlc_gets,
             lazy_print_count: self.lazy_print_count,
             counts: [
@@ -12492,12 +12493,10 @@ impl<'ir> Evaluator<'ir> {
             let deepest = start.then(applied.reach);
             if deepest.is_within_limits() && !TOO_DEEP.get() {
                 DEEPEST.set(DEEPEST.get().max(deepest));
-                self.captures += applied.captures;
                 return Ok(applied.value.value());
             }
         }
         let before = self.trail();
-        let captures = self.captures;
         let outer = DEEPEST.replace(start);
         let result = evaluate(self);
         let deepest = DEEPEST.get();
@@ -12505,13 +12504,13 @@ impl<'ir> Evaluator<'ir> {
         let value = result?;
         if let Some(scalar) = Scalar::new(&value)
             && !is_speculating()
+            && !TOO_DEEP.get()
             && self.trail() == before
         {
             self.applied.insert(
                 application,
                 Applied {
                     value: scalar,
-                    captures: self.captures - captures,
                     reach: deepest.past(start),
                 },
             );
