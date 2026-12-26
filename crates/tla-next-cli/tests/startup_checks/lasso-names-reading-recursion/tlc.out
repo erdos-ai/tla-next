@@ -1,0 +1,49 @@
+exit 13
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module M
+Linting of module M
+Warning: Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.
+(Use the -nowarning option to disable this warning.)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Error: Temporal properties High and Never were violated.
+
+Error: The following behavior constitutes a counter-example:
+
+State 1: <Initial predicate>
+/\ who = a
+/\ at = 0
+/\ on = FALSE
+
+State 2: <Next line 12, col 9 to line 12, col 56 of module M>
+/\ who = a
+/\ at = 1
+/\ on = TRUE
+
+State 3: <Next line 12, col 9 to line 12, col 56 of module M>
+/\ who = a
+/\ at = 2
+/\ on = FALSE
+
+State 4: <Next line 12, col 9 to line 12, col 56 of module M>
+/\ who = a
+/\ at = 0
+/\ on = TRUE
+
+State 5: <Next line 12, col 9 to line 12, col 56 of module M>
+/\ who = a
+/\ at = 1
+/\ on = FALSE
+
+State 6: <Next line 12, col 9 to line 12, col 56 of module M>
+/\ who = a
+/\ at = 2
+/\ on = TRUE
+
+Back to state 1: <Next line 12, col 9 to line 12, col 56 of module M>
+
+8 states generated, 6 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 6.

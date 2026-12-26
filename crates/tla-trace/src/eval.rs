@@ -219,6 +219,12 @@ pub(crate) fn filter_conversions() -> u64 {
     FILTER_CONVERSIONS.with(Cell::get)
 }
 
+// Whether what is evaluated now may be undone: the sets it normalizes and the filters it converts.
+fn is_speculating() -> bool {
+    crate::value::is_journaling()
+        || FILTER_CONVERSION_JOURNALS.with(|journals| !journals.borrow().is_empty())
+}
+
 pub(crate) struct FilterConversionRollback {
     active: bool,
 }
@@ -529,7 +535,7 @@ pub struct Context {
 
 /// Whether TLC's `Context` holds a binding (`isDeepEmpty`), as far as the evaluator knows it:
 /// none, perhaps some, or some.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Held {
     #[default]
     Empty,
@@ -1265,6 +1271,10 @@ pub struct Evaluator<'ir> {
     /// Where the evaluator made a value TLC shares with another, or shared one TLC made again,
     /// which a dumped trace, writing each object once, would show.
     pub(crate) unshared: Option<&'static str>,
+    /// What applying a defined function of constant level to a scalar gave (`apply_constant`).
+    applied: HashMap<Application, Applied>,
+    /// Whether the body of each defined function applied may have an effect (`EFFECTS`).
+    applied_effects: HashMap<NodeId, bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -1493,6 +1503,127 @@ thread_local! {
     // Whether the nesting that last went too deep is a recursion TLC never finishes, reached only
     // through what TLC evaluates in `Tool` itself (`Evaluator::is_endless_recursion`).
     static ENDLESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // The deepest nesting since `Evaluator::apply_constant` last began one.
+    static DEEPEST: std::cell::Cell<Reach> = const { std::cell::Cell::new(Reach { depth: 0, recursions: 0, stack: 0 }) };
+}
+
+/// How deep a nesting is: its frames, the recursive ones of them, and the bytes of the stack.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Reach {
+    depth: u32,
+    recursions: u32,
+    stack: usize,
+}
+
+impl Reach {
+    fn here() -> Reach {
+        let frame = 0u8;
+        let depth = DEPTH.get();
+        Reach {
+            depth,
+            recursions: RECURSIONS.get(),
+            stack: match depth {
+                0 => 0,
+                _ => BASE.get().abs_diff(std::ptr::addr_of!(frame) as usize),
+            },
+        }
+    }
+
+    fn max(self, other: Reach) -> Reach {
+        Reach {
+            depth: self.depth.max(other.depth),
+            recursions: self.recursions.max(other.recursions),
+            stack: self.stack.max(other.stack),
+        }
+    }
+
+    fn past(self, start: Reach) -> Reach {
+        Reach {
+            depth: self.depth.saturating_sub(start.depth),
+            recursions: self.recursions.saturating_sub(start.recursions),
+            stack: self.stack.saturating_sub(start.stack),
+        }
+    }
+
+    fn then(self, further: Reach) -> Reach {
+        Reach {
+            depth: self.depth + further.depth,
+            recursions: self.recursions + further.recursions,
+            stack: self.stack + further.stack,
+        }
+    }
+
+    fn is_within_limits(self) -> bool {
+        self.depth <= MAXIMUM_DEPTH
+            && self.recursions <= MAXIMUM_RECURSION
+            && self.stack <= MAXIMUM_STACK_BYTES
+    }
+}
+
+/// An application of a defined function to a scalar, and what of the evaluator's control decides
+/// how it evaluates a body that reads no state.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Application {
+    body: NodeId,
+    argument: Scalar,
+    caller: Held,
+    is_primed: bool,
+    is_cache_primed: bool,
+    is_enabling: bool,
+    is_kept_lazy: bool,
+    holds_operand_lambdas: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Scalar {
+    Bool(bool),
+    Int(i32),
+    Str(Rc<Text>),
+    Model(Rc<Text>),
+}
+
+impl Scalar {
+    fn new(value: &Value) -> Option<Scalar> {
+        Some(match value {
+            Value::Bool(value) => Scalar::Bool(*value),
+            Value::Int(value) => Scalar::Int(*value),
+            Value::Str(text) => Scalar::Str(Rc::clone(text)),
+            Value::Model(text) => Scalar::Model(Rc::clone(text)),
+            _ => return None,
+        })
+    }
+
+    fn value(&self) -> Value {
+        match self {
+            Scalar::Bool(value) => Value::Bool(*value),
+            Scalar::Int(value) => Value::Int(*value),
+            Scalar::Str(text) => Value::Str(Rc::clone(text)),
+            Scalar::Model(text) => Value::Model(Rc::clone(text)),
+        }
+    }
+}
+
+/// The scalar an application gave, how many closures evaluating it made, and how deep it went.
+#[derive(Clone)]
+struct Applied {
+    value: Scalar,
+    captures: u64,
+    reach: Reach,
+}
+
+/// Everything the evaluator counts of what it read, printed, drew, declined to follow or left to
+/// its caller to notice: an evaluation that changes none of it shows only as its value.
+#[derive(PartialEq, Eq)]
+struct Trail {
+    effects: Effects,
+    reads: u64,
+    varying_tlc_gets: u64,
+    lazy_print_count: u64,
+    counts: [usize; 9],
+    prints: [usize; 5],
+    conversions: (u64, u64),
+    unshared: Option<&'static str>,
+    is_skipped_startup_read: bool,
 }
 
 /// Whether the nesting that last went too deep, since this was last asked, is a recursion TLC
@@ -3062,6 +3193,8 @@ impl<'ir> Evaluator<'ir> {
             lazy_print_keys: Vec::new(),
             cache_control_primed: false,
             once_named: None,
+            applied: HashMap::new(),
+            applied_effects: HashMap::new(),
             unshared: None,
         }
     }
@@ -9887,6 +10020,11 @@ impl<'ir> Evaluator<'ir> {
             TOO_DEEP.set(true);
             return fail("recursion too deep");
         }
+        DEEPEST.set(DEEPEST.get().max(Reach {
+            depth: outer.depth,
+            recursions: outer.recursions + u32::from(is_recursive),
+            stack: BASE.get().abs_diff(here),
+        }));
         DEPTH.set(outer.depth + 1);
         RECURSIONS.set(outer.recursions + u32::from(is_recursive));
         work(self)
@@ -12274,6 +12412,113 @@ impl<'ir> Evaluator<'ir> {
         })
     }
 
+    fn trail(&self) -> Trail {
+        Trail {
+            effects: self.lazy_effects(),
+            reads: self.reads,
+            varying_tlc_gets: self.varying_tlc_gets,
+            lazy_print_count: self.lazy_print_count,
+            counts: [
+                self.unsure_register_reads,
+                self.lazy_unions,
+                self.lazy_domains,
+                self.lazy_body_effects,
+                self.unfollowed_constructions,
+                self.unfollowed_print_normalizations,
+                self.failed_startup_uses,
+                self.print_normalizations.0,
+                self.kept_lazy.len(),
+            ],
+            prints: [
+                crate::print::unsorted_prints(),
+                crate::print::null_prints(),
+                crate::print::unexpanded_prints(),
+                crate::sets::ordered_walks(),
+                crate::sets::combination_sort_failures(),
+            ],
+            conversions: (filter_conversions(), crate::value::reheld()),
+            unshared: self.unshared,
+            is_skipped_startup_read: self.is_skipped_startup_read.get(),
+        }
+    }
+
+    // The body, at an argument, of a function whose context binds nothing. TLC evaluates it at each
+    // application of a function it keeps lazy (`FcnLambdaValue.apply`), a recursive one's of itself
+    // too. Where the body reads no state, leaves no trail and gives a scalar, which nothing shares
+    // or sorts, evaluating it again gives that scalar and nothing else, so it is remembered.
+    fn apply_constant(
+        &mut self,
+        body: NodeId,
+        argument: &Value,
+        context: &Context,
+        is_recursive: bool,
+    ) -> Evaluated<Value> {
+        let evaluate = |evaluator: &mut Self| {
+            evaluator.nesting(is_recursive, |evaluator| evaluator.evaluate(body, context))
+        };
+        let is_followed = self.call_stack.is_some()
+            || self.is_starting
+            || self.is_processing_constants
+            || self.is_assumption
+            || self.is_checking_assumption
+            || self.startup_ranked.is_some()
+            || self.asserting > 0;
+        let Some(argument) = Scalar::new(argument).filter(|_| !is_followed) else {
+            return evaluate(self);
+        };
+        let has_effect = match self.applied_effects.get(&body) {
+            Some(&has_effect) => has_effect,
+            None => {
+                let has_effect = self.has_effect(body, context);
+                self.applied_effects.insert(body, has_effect);
+                has_effect
+            }
+        };
+        if has_effect {
+            return evaluate(self);
+        }
+        let application = Application {
+            body,
+            argument,
+            caller: context.caller,
+            is_primed: context.is_primed,
+            is_cache_primed: self.cache_control_primed,
+            is_enabling: self.is_enabling,
+            is_kept_lazy: self.keeping_lazy > 0,
+            holds_operand_lambdas: self.holds_operand_lambdas,
+        };
+        let start = Reach::here();
+        if let Some(applied) = self.applied.get(&application) {
+            let deepest = start.then(applied.reach);
+            if deepest.is_within_limits() && !TOO_DEEP.get() {
+                DEEPEST.set(DEEPEST.get().max(deepest));
+                self.captures += applied.captures;
+                return Ok(applied.value.value());
+            }
+        }
+        let before = self.trail();
+        let captures = self.captures;
+        let outer = DEEPEST.replace(start);
+        let result = evaluate(self);
+        let deepest = DEEPEST.get();
+        DEEPEST.set(outer.max(deepest));
+        let value = result?;
+        if let Some(scalar) = Scalar::new(&value)
+            && !is_speculating()
+            && self.trail() == before
+        {
+            self.applied.insert(
+                application,
+                Applied {
+                    value: scalar,
+                    captures: self.captures - captures,
+                    reach: deepest.past(start),
+                },
+            );
+        }
+        Ok(value)
+    }
+
     fn apply_function_value(
         &mut self,
         node: NodeId,
@@ -12331,9 +12576,13 @@ impl<'ir> Evaluator<'ir> {
             }
             let bound_context = self.bind_pattern(&bound.pattern, &argument, &inner)?;
             let before_body = effects(self);
-            let value = self.nesting(is_recursive, |evaluator| {
-                evaluator.evaluate(body, &bound_context)
-            })?;
+            let value = if inner.env.0.is_some() || inner.at.is_some() {
+                self.nesting(is_recursive, |evaluator| {
+                    evaluator.evaluate(body, &bound_context)
+                })
+            } else {
+                self.apply_constant(body, &argument, &bound_context, is_recursive)
+            }?;
             if is_built && before_body != effects(self) {
                 return fail(BUILT_LET_FUNCTION_EFFECTS);
             }
@@ -19780,6 +20029,138 @@ mod tests {
         other.current[0] = Some(Value::Int(4));
         assert!(matches!(other.binding(&frame, &context), Ok(Value::Int(4))));
         assert_eq!(other.printed.len(), 1);
+    }
+
+    // Runs `check` with the IR of a module of `definitions` that keeps each of them, on a stack as
+    // deep as the evaluator nests.
+    fn with_model(
+        definitions: &str,
+        check: impl FnOnce(&Ir, &dyn Fn(&str) -> NodeId) + Send + 'static,
+    ) {
+        let source = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{definitions}\n\
+             Init == x = 0\nNext == x' = x + Goal\n===="
+        );
+        let run = move || {
+            let lowered = tla_front::model::lower_front_ranking_of(
+                &tla_front::model::ModelSources {
+                    source: &source,
+                    load_module: &|_| None,
+                    load_class: &|_| None,
+                },
+                "INIT Init\nNEXT Next\n",
+                &tla_front::model::ModelOptions {
+                    libraries: &[],
+                    version: None,
+                    is_warning_enabled: true,
+                    is_spec_described: true,
+                    random_seed: 0,
+                    root_extendees: &[],
+                },
+                &|_, _, _| Vec::new(),
+            )
+            .unwrap_or_else(|_| panic!("a model that lowers: {source}"));
+            let ir = tla_ir::decode(&lowered.ir).expect("an IR that decodes");
+            let body_of = |name: &str| {
+                ir.definitions
+                    .iter()
+                    .find_map(|&node| match &ir.nodes.arena[node as usize].kind {
+                        NodeKind::Definition(definition)
+                            if *ir.texts[definition.name as usize] == *name =>
+                        {
+                            Some(definition.body)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("a definition of {name}"))
+            };
+            check(&ir, &body_of);
+        };
+        std::thread::Builder::new()
+            .stack_size(4 * MAXIMUM_STACK_BYTES)
+            .spawn(run)
+            .expect("a thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    fn int_of(evaluator: &mut Evaluator<'_>, body: NodeId) -> Evaluated<i32> {
+        match evaluator.evaluate(body, &Context::default())? {
+            Value::Int(value) => Ok(value),
+            value => panic!("an integer, not {}", format_value(&value)),
+        }
+    }
+
+    #[test]
+    fn a_constant_function_that_recurses_twice_is_evaluated_once_at_each_argument() {
+        with_model(
+            "F[i \\in 0..45] == IF i < 2 THEN i ELSE F[i - 1] + F[i - 2]\n\
+             Goal == F[x + 45]",
+            |ir, body_of| {
+                let mut evaluator = Evaluator::new(ir);
+                evaluator.current[0] = Some(Value::Int(0));
+                assert!(matches!(
+                    int_of(&mut evaluator, body_of("Goal")),
+                    Ok(1_134_903_170)
+                ));
+                assert_eq!(evaluator.applied.len(), 46);
+            },
+        );
+    }
+
+    #[test]
+    fn a_function_that_reads_the_state_or_prints_is_evaluated_at_each_application() {
+        with_model(
+            "Read[i \\in 0..2] == IF i = 0 THEN x ELSE Read[i - 1]\n\
+             Told[i \\in 0..2] == IF i = 0 THEN PrintT(x) ELSE Told[i - 1]\n\
+             Goal == Read[2] + (IF Told[x % 2] THEN 10 ELSE 0)",
+            |ir, body_of| {
+                let mut evaluator = Evaluator::new(ir);
+                let goal = body_of("Goal");
+                for (state, printed) in [(1, 1), (2, 2), (1, 3)] {
+                    evaluator.current[0] = Some(Value::Int(state));
+                    assert!(
+                        matches!(int_of(&mut evaluator, goal), Ok(value) if value == state + 10)
+                    );
+                    assert_eq!(evaluator.printed.len(), printed);
+                }
+                assert!(evaluator.applied.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn a_remembered_application_goes_as_deep_as_it_did() {
+        with_model(
+            "Deep[i \\in 0..9000] == IF i = 0 THEN 0 ELSE Deep[i - 1] + 1\n\
+             Goal == Deep[x]",
+            |ir, body_of| {
+                let goal = body_of("Goal");
+                let is_too_deep = |evaluator: &mut Evaluator<'_>, argument: i32| {
+                    evaluator.current[0] = Some(Value::Int(argument));
+                    match int_of(evaluator, goal) {
+                        Ok(value) => {
+                            assert_eq!(value, argument);
+                            false
+                        }
+                        Err(error) => {
+                            assert_eq!(error.reason, "recursion too deep");
+                            true
+                        }
+                    }
+                };
+                let limit = (1..)
+                    .map(|step| step * 50)
+                    .find(|&argument| is_too_deep(&mut Evaluator::new(ir), argument))
+                    .expect("a limit");
+                let mut evaluator = Evaluator::new(ir);
+                for argument in (0..limit).step_by(50) {
+                    assert!(!is_too_deep(&mut evaluator, argument));
+                }
+                assert!(!evaluator.applied.is_empty());
+                assert!(is_too_deep(&mut evaluator, limit));
+            },
+        );
     }
 
     #[test]
