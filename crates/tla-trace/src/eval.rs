@@ -12095,20 +12095,36 @@ impl<'ir> Evaluator<'ir> {
     // operator argument may be one.
     pub(crate) fn has_effect(&self, node: NodeId, context: &Context) -> bool {
         self.may_reach_in(node, context, false, &|kind, ir| {
-            names_builtin(kind, ir, EFFECTS)
+            matches!(kind, NodeKind::Identifier(name) | NodeKind::Apply { name, .. }
+                if !name.is_local
+                    && matches!(name.resolution, Resolution::Builtin(index)
+                        if EFFECTS.contains(&&*ir.texts[ir.builtins[index as usize].name as usize])))
         })
     }
 
-    /// Whether evaluating an expression may show or read more than its states: an effect
-    /// (`has_effect`) or a warning, in it or in any definition it names, a constant one too, which
-    /// TLC evaluates again where it failed as TLC started.
+    /// Whether evaluating an expression may show, read or set more than its states: a builtin but
+    /// those of `PURE`, or what may warn, in it or in any definition it names, a constant one too,
+    /// which TLC evaluates again where it failed as TLC started.
     pub(crate) fn may_show(&self, node: NodeId, context: &Context) -> bool {
         let is_warning_enabled = self.ir.model.is_warning_enabled;
-        self.may_reach_in(node, context, true, &|kind, ir| {
-            names_builtin(kind, ir, EFFECTS)
-                || names_builtin(kind, ir, &["AssertEq", "Trace"])
-                || is_warning_enabled
-                    && matches!(kind, NodeKind::Unchanged(_) | NodeKind::Except { .. })
+        self.may_reach_in(node, context, true, &|kind, ir| match kind {
+            NodeKind::Identifier(name)
+            | NodeKind::OperatorReference(name)
+            | NodeKind::Apply { name, .. }
+                if !name.is_local =>
+            {
+                match name.resolution {
+                    Resolution::Builtin(index) => {
+                        let builtin = &ir.builtins[index as usize];
+                        builtin.flags & tla_ir::Builtin::EXTERNAL_CLASS != 0
+                            || !PURE.contains(&&*ir.texts[builtin.name as usize])
+                    }
+                    Resolution::None => !PURE.contains(&&*ir.texts[name.text as usize]),
+                    _ => false,
+                }
+            }
+            NodeKind::Unchanged(_) | NodeKind::Except { .. } => is_warning_enabled,
+            _ => false,
         })
     }
 
@@ -12125,14 +12141,14 @@ impl<'ir> Evaluator<'ir> {
     }
 
     // Whether an expression, or a definition, an operator argument or a LET definition it names,
-    // as `context` binds them, holds a node `is_met` takes, but, unless `follows_constants`, in a
-    // constant definition without parameters TLC evaluates once. A builtin passed as an operator
-    // argument may be any.
+    // as `context` binds them, holds a node `is_met` takes, but, unless `follows_everything`, in a
+    // constant definition without parameters TLC evaluates once or a definition passed as an
+    // operator argument. A builtin passed so may be any.
     fn may_reach_in(
         &self,
         node: NodeId,
         context: &Context,
-        follows_constants: bool,
+        follows_everything: bool,
         is_met: &dyn Fn(&NodeKind, &Ir) -> bool,
     ) -> bool {
         let mut seen = HashSet::new();
@@ -12167,14 +12183,19 @@ impl<'ir> Evaluator<'ir> {
                     pending.push(bound);
                 }
             }
-            if let NodeKind::Identifier(name) | NodeKind::Apply { name, .. } = kind
+            let named = match kind {
+                NodeKind::Identifier(name) | NodeKind::Apply { name, .. } => Some(name),
+                NodeKind::OperatorReference(name) if follows_everything => Some(name),
+                _ => None,
+            };
+            if let Some(name) = named
                 && !name.is_local
             {
                 match name.resolution {
                     Resolution::Builtin(_) => {}
                     Resolution::Definition(index) => {
                         let definition = self.ir.definitions[index as usize];
-                        let is_evaluated_once = !follows_constants
+                        let is_evaluated_once = !follows_everything
                             && matches!(&self.definition(definition).form,
                             DefinitionForm::Operator(params) if params.is_empty())
                             && !self
@@ -19099,13 +19120,57 @@ const EFFECTS: &[&str] = &[
     "IOEnv",
 ];
 
-// Whether an expression applies or names one of the builtins `names` lists.
-fn names_builtin(kind: &NodeKind, ir: &Ir, names: &[&str]) -> bool {
-    matches!(kind, NodeKind::Identifier(name) | NodeKind::Apply { name, .. }
-        if !name.is_local
-            && matches!(name.resolution, Resolution::Builtin(index)
-                if names.contains(&&*ir.texts[ir.builtins[index as usize].name as usize])))
-}
+/// The builtins whose evaluation shows, reads and sets nothing but the values it is given.
+const PURE: &[&str] = &[
+    "TRUE",
+    "FALSE",
+    "BOOLEAN",
+    "STRING",
+    "=",
+    "#",
+    "~",
+    "<=>",
+    "/\\",
+    "\\/",
+    "=>",
+    "\\in",
+    "\\notin",
+    "\\subseteq",
+    "\\cup",
+    "\\cap",
+    "\\",
+    "SUBSET",
+    "UNION",
+    "DOMAIN",
+    "Nat",
+    "Int",
+    "+",
+    "-",
+    "-.",
+    "*",
+    "^",
+    "\\div",
+    "%",
+    "..",
+    "<",
+    ">",
+    "<=",
+    ">=",
+    "IsFiniteSet",
+    "Cardinality",
+    "Seq",
+    "Len",
+    "\\o",
+    "Append",
+    "Head",
+    "Tail",
+    "SubSeq",
+    "SelectSeq",
+    ":>",
+    "@@",
+    "Permutations",
+    "SortSeq",
+];
 
 /// The builtins of `EFFECTS` but those whose effect the startup sees run: Print, PrintT,
 /// RandomElement, RandomSubset and TLCSet.
