@@ -339,6 +339,12 @@ impl MemoTable {
         self.is_enabled
     }
 
+    /// Takes back the last lookup, which found nothing, where that is an answer too: only what the
+    /// table keeps then counts against it.
+    pub(crate) fn uncount_miss(&mut self) {
+        self.lookups -= 1;
+    }
+
     /// Whether to do without the table this once, as its keys were mostly computed for nothing.
     #[inline(always)]
     pub(crate) fn is_resting(&mut self) -> bool {
@@ -347,8 +353,8 @@ impl MemoTable {
         is_resting
     }
 
-    /// Notes that its keys were computed for nothing: one can't be a key, or the expression may
-    /// leave one unread. A table that this mostly happens to is tried only now and then.
+    /// Notes that its keys were computed for nothing, as one can't be a key. A table that this
+    /// mostly happens to is tried only now and then.
     pub(crate) fn note_idle(&mut self) {
         self.idle = (self.idle + 1).min(IDLE_LIMIT);
         if self.idle == IDLE_LIMIT {
