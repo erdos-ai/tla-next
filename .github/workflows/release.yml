@@ -81,7 +81,7 @@ jobs:
           bun scripts/platform-packages.ts build
           bun run build
           TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-${{ matrix.arch }}-gnu/tla-next-engine.node" \
-            bun test tests/unit
+            bun test --parallel --timeout 30000 tests/unit
           bun scripts/platform-packages.ts install-test
           platform=$(bun scripts/platform-packages.ts pack "$RUNNER_TEMP/npm-packages")
           echo "Packed $(basename "$platform"), sha256 $(sha256sum "$platform" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -189,7 +189,7 @@ jobs:
         working-directory: js
         run: |
           set -euo pipefail
-          TLA_NEXT_ENGINE_ADDON="$PWD/npm/darwin-arm64/tla-next-engine.node" bun test tests/unit
+          TLA_NEXT_ENGINE_ADDON="$PWD/npm/darwin-arm64/tla-next-engine.node" bun test --parallel --timeout 30000 tests/unit
           bun scripts/platform-packages.ts install-test
       - name: Test x64 bindings under Rosetta
         if: matrix.arch == 'x64'
