@@ -1113,7 +1113,9 @@ pub struct Evaluator<'ir> {
     pub next_level: Option<i32>,
     pub printed: Vec<crate::OutputEvent>,
     has_uninitialized_literals: bool,
-    pub target: Option<Vec<Value>>,
+    /// The state a walk looks for, whose assignments of other values the walk passes over; none
+    /// for a variable whose value the walk is to compare itself.
+    pub target: Option<Vec<Option<Value>>>,
     pub(crate) is_enabling: bool,
     /// The function application the walk tests, and whether it walks the initial predicate:
     /// `getInitStates`, `getNextStates` and `enabled` word a non-function applied there apart.
@@ -12179,7 +12181,7 @@ impl<'ir> Evaluator<'ir> {
     // one TLC evaluates once, a constant definition without parameters. A builtin passed as an
     // operator argument may be one.
     pub(crate) fn has_effect(&self, node: NodeId, context: &Context) -> bool {
-        self.may_reach_in(node, context, &|kind, ir| {
+        self.may_reach_in(node, context, false, &|kind, ir| {
             matches!(kind, NodeKind::Identifier(name) | NodeKind::Apply { name, .. }
                 if !name.is_local
                     && matches!(name.resolution, Resolution::Builtin(index)
@@ -12187,11 +12189,38 @@ impl<'ir> Evaluator<'ir> {
         })
     }
 
+    /// Whether evaluating an expression may show, read or set more than its states: a builtin but
+    /// those of `PURE`, or what may warn, in it or in any definition it names, a constant one too,
+    /// which TLC evaluates again where it failed as TLC started.
+    pub(crate) fn may_show(&self, node: NodeId, context: &Context) -> bool {
+        let is_warning_enabled = self.ir.model.is_warning_enabled;
+        self.may_reach_in(node, context, true, &|kind, ir| match kind {
+            NodeKind::Identifier(name)
+            | NodeKind::OperatorReference(name)
+            | NodeKind::Apply { name, .. }
+                if !name.is_local =>
+            {
+                match name.resolution {
+                    Resolution::Builtin(index) => {
+                        let builtin = &ir.builtins[index as usize];
+                        builtin.flags & tla_ir::Builtin::EXTERNAL_CLASS != 0
+                            || !PURE.contains(&&*ir.texts[builtin.name as usize])
+                    }
+                    Resolution::None => !PURE.contains(&&*ir.texts[name.text as usize]),
+                    _ => false,
+                }
+            }
+            NodeKind::Unchanged(_) | NodeKind::Except { .. } => is_warning_enabled,
+            NodeKind::Subexpression(_) => true,
+            _ => false,
+        })
+    }
+
     // Whether an expression may be of action level: a prime, UNCHANGED or ENABLED in it, as
     // `has_effect` walks it. TLC evaluates such a body as an action where an action applies the
     // function (`getNextStates`' OPCODE_fa), which the replay of its value doesn't follow.
     fn may_prime(&self, node: NodeId, context: &Context) -> bool {
-        self.may_reach_in(node, context, &|kind, _| {
+        self.may_reach_in(node, context, false, &|kind, _| {
             matches!(
                 kind,
                 NodeKind::Prime(_) | NodeKind::Unchanged(_) | NodeKind::Enabled(_)
@@ -12200,12 +12229,14 @@ impl<'ir> Evaluator<'ir> {
     }
 
     // Whether an expression, or a definition, an operator argument or a LET definition it names,
-    // as `context` binds them, holds a node `is_met` takes, but in a constant definition without
-    // parameters TLC evaluates once. A builtin passed as an operator argument may be any.
+    // as `context` binds them, holds a node `is_met` takes, but, unless `follows_everything`, in a
+    // constant definition without parameters TLC evaluates once or a definition passed as an
+    // operator argument. A builtin passed so may be any.
     fn may_reach_in(
         &self,
         node: NodeId,
         context: &Context,
+        follows_everything: bool,
         is_met: &dyn Fn(&NodeKind, &Ir) -> bool,
     ) -> bool {
         let mut seen = HashSet::new();
@@ -12240,14 +12271,20 @@ impl<'ir> Evaluator<'ir> {
                     pending.push(bound);
                 }
             }
-            if let NodeKind::Identifier(name) | NodeKind::Apply { name, .. } = kind
+            let named = match kind {
+                NodeKind::Identifier(name) | NodeKind::Apply { name, .. } => Some(name),
+                NodeKind::OperatorReference(name) if follows_everything => Some(name),
+                _ => None,
+            };
+            if let Some(name) = named
                 && !name.is_local
             {
                 match name.resolution {
                     Resolution::Builtin(_) => {}
                     Resolution::Definition(index) => {
                         let definition = self.ir.definitions[index as usize];
-                        let is_evaluated_once = matches!(&self.definition(definition).form,
+                        let is_evaluated_once = !follows_everything
+                            && matches!(&self.definition(definition).form,
                             DefinitionForm::Operator(params) if params.is_empty())
                             && !self
                                 .can_read(self.definition(definition).body, &Context::default());
@@ -12257,6 +12294,12 @@ impl<'ir> Evaluator<'ir> {
                     }
                     _ => {}
                 }
+            }
+            // `children` leaves out the set a filter tests.
+            if let NodeKind::SetFilter { bound, .. } = kind
+                && follows_everything
+            {
+                pending.push((bound.set, context.clone()));
             }
             pending.extend(
                 kind.children()
@@ -19173,6 +19216,58 @@ const EFFECTS: &[&str] = &[
     "IOEnv",
 ];
 
+/// The builtins whose evaluation shows, reads and sets nothing but the values it is given.
+const PURE: &[&str] = &[
+    "TRUE",
+    "FALSE",
+    "BOOLEAN",
+    "STRING",
+    "=",
+    "#",
+    "~",
+    "<=>",
+    "/\\",
+    "\\/",
+    "=>",
+    "\\in",
+    "\\notin",
+    "\\subseteq",
+    "\\cup",
+    "\\cap",
+    "\\",
+    "SUBSET",
+    "UNION",
+    "DOMAIN",
+    "Nat",
+    "Int",
+    "+",
+    "-",
+    "-.",
+    "*",
+    "^",
+    "\\div",
+    "%",
+    "..",
+    "<",
+    ">",
+    "<=",
+    ">=",
+    "IsFiniteSet",
+    "Cardinality",
+    "Seq",
+    "Len",
+    "\\o",
+    "Append",
+    "Head",
+    "Tail",
+    "SubSeq",
+    "SelectSeq",
+    ":>",
+    "@@",
+    "Permutations",
+    "SortSeq",
+];
+
 /// The builtins of `EFFECTS` but those whose effect the startup sees run: Print, PrintT,
 /// RandomElement, RandomSubset and TLCSet.
 const UNSEEN_EFFECTS: &[&str] = &[
@@ -19578,6 +19673,22 @@ fn is_null_enumeration(elements: &[Value]) -> Evaluated<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takes_no_builtin_with_an_effect_for_pure() {
+        let registers = ["TLCGetAndSet", "TLCGetOrDefault"];
+        let others = [
+            "Assert",
+            "AssertEq",
+            "Trace",
+            "PickSuccessor",
+            "TLCDefer",
+            "TLCCache",
+        ];
+        for name in [EFFECTS, UNSEEN_EFFECTS, &registers, &others].concat() {
+            assert!(!PURE.contains(&name), "{name}");
+        }
+    }
 
     #[test]
     fn keeps_the_values_it_gives_a_source() {
