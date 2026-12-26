@@ -3,8 +3,8 @@ use std::path::Path;
 use crate::host_path::Platform;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
-use tla_engine::Prints;
 use tla_engine::clock::Instant;
+use tla_engine::{Options, Prints};
 
 use tla_engine::search::{
     Continued, ContinuedTrace, Delegated, ErrorSite, HostFiles, JsonFiles, LeftStartup,
@@ -3604,6 +3604,8 @@ fn check_spec(
         .flatten();
     let keeps_fingerprint_order =
         args.distributed || dfid.is_some() || is_dumped || dot.is_some() || state_log.is_some();
+    let is_set =
+        |name: &str, value: &str| printer.host.get_variable(name).as_deref() == Some(value);
     let mut settings = Settings {
         dfid,
         progress_interval: match report {
@@ -3615,8 +3617,12 @@ fn check_spec(
         keeps_fingerprint_order,
         is_violation_reported: true,
         handoff_on_stop: false,
-        is_fingerprint_verified: printer.host.get_variable("TLA_NEXT_FP_VERIFY").as_deref()
-            == Some("1"),
+        compile: Options {
+            is_memo_off: is_set("TLA_NEXT_MEMO", "off"),
+            is_epoch_checked: is_set("TLA_NEXT_EPOCH_CHECK", "1"),
+        },
+        is_fingerprint_verified: is_set("TLA_NEXT_FP_VERIFY", "1"),
+        is_live_checked: is_set("TLA_NEXT_LIVE_CHECK", "1"),
         is_failed_startup_retried: config
             .substitutions
             .iter()

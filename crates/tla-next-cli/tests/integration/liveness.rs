@@ -87,7 +87,8 @@ fn prints_a_lasso_whose_actions_print_as_tlc_rebuilds_it() {
 // properties, whose lassos take many shapes, and specs whose property reads TLCGet("level") over a
 // graph of three to five states (`Level*`): the binary prints what TLC built at d8fb231 prints
 // for each (`lasso-grid/*.out`, with -fp 0 -seed 0 -nowarning), on one thread and with every level
-// shared between four, checking the properties periodically and at the end.
+// shared between four, checking the properties periodically and at the end, and with each of the
+// engine's self-checks of its caches and of the steps that answer ENABLED and the fairness.
 #[test]
 fn prints_the_lassos_tlc_prints() {
     let grid = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lasso-grid");
@@ -140,7 +141,13 @@ fn prints_the_lassos_tlc_prints() {
         let expected =
             std::fs::read_to_string(grid.join(format!("{name}.out"))).expect("TLC's output");
         for check in [&[][..], &["-lncheck", "final"][..]] {
-            for threads in ["1", "4"] {
+            for (threads, self_check) in [
+                ("1", ("TLA_NEXT_WORKERS", "1")),
+                ("4", ("TLA_NEXT_WORKERS", "4")),
+                ("1", ("TLA_NEXT_MEMO", "off")),
+                ("1", ("TLA_NEXT_EPOCH_CHECK", "1")),
+                ("1", ("TLA_NEXT_LIVE_CHECK", "1")),
+            ] {
                 let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
                     .args([
                         "-workers",
@@ -157,6 +164,7 @@ fn prints_the_lassos_tlc_prints() {
                     .current_dir(&directory)
                     .env("TLA_NEXT_WORKERS", threads)
                     .env("TLA_NEXT_SHARED_LEVEL", "1")
+                    .env(self_check.0, self_check.1)
                     .output()
                     .expect("the binary runs");
                 let actual = format!(
@@ -171,7 +179,7 @@ fn prints_the_lassos_tlc_prints() {
                         .push((
                             index,
                             format!(
-                                "{name} {check:?} on {threads}: {}\n{actual}",
+                                "{name} {check:?} on {threads} with {self_check:?}: {}\n{actual}",
                                 String::from_utf8_lossy(&output.stderr)
                             ),
                         ));
@@ -186,6 +194,26 @@ fn prints_the_lassos_tlc_prints() {
     differences.sort_by_key(|(index, _)| *index);
     let differences: Vec<String> = differences.into_iter().map(|(_, diff)| diff).collect();
     assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn reads_the_self_check_of_the_liveness_steps() {
+    let spec = "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == PrintT(x) /\\ x' = (x + 1) % 3\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == []<>(x = 2)\n====\n";
+    let (output, directory) =
+        run_lowered("self-check", spec, "SPECIFICATION Spec\nPROPERTY Live\n");
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let checked = Command::new(env!("CARGO_BIN_EXE_tla-next"))
+        .args(["-noTE", "Stop"])
+        .current_dir(&directory)
+        .env("TLA_NEXT_LIVE_CHECK", "1")
+        .output()
+        .expect("the binary runs");
+    std::fs::remove_dir_all(directory).expect("removed");
+    crate::common::assert_declined(
+        &checked,
+        "the engine stopped: printing where the native checker doesn't check the temporal properties: TLA_NEXT_LIVE_CHECK",
+        "self-check",
+    );
 }
 
 // A lasso whose cycle ends in its first state: TLC prints every state of the path, the last
