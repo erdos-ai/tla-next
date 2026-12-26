@@ -12124,6 +12124,7 @@ impl<'ir> Evaluator<'ir> {
                 }
             }
             NodeKind::Unchanged(_) | NodeKind::Except { .. } => is_warning_enabled,
+            NodeKind::Subexpression(_) => true,
             _ => false,
         })
     }
@@ -12206,6 +12207,12 @@ impl<'ir> Evaluator<'ir> {
                     }
                     _ => {}
                 }
+            }
+            // `children` leaves out the set a filter tests.
+            if let NodeKind::SetFilter { bound, .. } = kind
+                && follows_everything
+            {
+                pending.push((bound.set, context.clone()));
             }
             pending.extend(
                 kind.children()

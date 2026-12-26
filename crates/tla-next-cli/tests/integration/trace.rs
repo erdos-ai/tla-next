@@ -315,6 +315,11 @@ fn shows_again_what_the_initial_predicate_shows_of_every_state() {
     for (test, definitions, conjunct) in [
         ("print", "", "PrintT(\"shown\")"),
         ("print-definition", constant, "Shown"),
+        (
+            "print-filter",
+            "",
+            "{a \\in {PrintT(\"shown\")} : TRUE} # {}",
+        ),
     ] {
         let init = format!("x \\in 1..4 /\\ {conjunct} /\\ y = 0");
         let text = violation_of(test, definitions, &init, "n < 1 \\/ x # 2");
