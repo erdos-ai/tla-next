@@ -19579,6 +19579,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn takes_no_builtin_with_an_effect_for_pure() {
+        let registers = ["TLCGetAndSet", "TLCGetOrDefault"];
+        let others = [
+            "Assert",
+            "AssertEq",
+            "Trace",
+            "PickSuccessor",
+            "TLCDefer",
+            "TLCCache",
+        ];
+        for name in [EFFECTS, UNSEEN_EFFECTS, &registers, &others].concat() {
+            assert!(!PURE.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
     fn keeps_the_values_it_gives_a_source() {
         let mut stack = CallStack::default();
         let Value::Set(elements) = Value::set(vec![Value::Int(1)]) else {

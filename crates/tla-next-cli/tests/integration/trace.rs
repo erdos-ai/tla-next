@@ -325,22 +325,38 @@ fn shows_again_what_the_initial_predicate_shows_of_every_state() {
 
 #[test]
 fn sets_again_the_registers_the_initial_predicate_sets_of_every_state() {
-    // TLC's walk of the four initial states for the trace adds 4 to the 4 its search counted, and
-    // its walk for the counterexample 4 more (TLC at d8fb231).
-    let spec = "---- MODULE Counted ----\nEXTENDS Integers, TLC, TLCExt\nVARIABLES x, n\nInit == x \\in 1..4 /\\ TLCGetAndSet(0, LAMBDA a, b : a + b, 1, 0) >= 0 /\\ n = 0\nNext == n < 2 /\\ PrintT(<<\"count\", TLCGetOrDefault(0, 7)>>) /\\ n' = n + 1 /\\ x' = x\nInv == n < 2 \\/ x # 2\n====\n";
+    // TLC's walk of the three initial states for the trace adds 3 to the 3 its search counted, and
+    // its walk for the counterexample 3 more (TLC at d8fb231).
     let config = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    let (output, directory) = run_spec(
-        "counted",
-        spec,
-        config,
-        &["-noTE", "-seed", "1", "-fp", "0"],
+    let args = ["-noTE", "-seed", "1", "-fp", "0"];
+    let check = |test: &str, variables: &str, conjunct: &str, unchanged: &str| {
+        let spec = format!(
+            "---- MODULE Counted ----\nEXTENDS Integers, TLC, TLCExt\nVARIABLES {variables}\nInit == x \\in 1..3 /\\ {conjunct} /\\ k = 0\nNext == k < 4 /\\ k' = k + 1 /\\ {unchanged} /\\ PrintT(TLCGetOrDefault(1, 0))\nInv == x < 3 \\/ k < 2\n====\n"
+        );
+        let (output, directory) = run_spec(test, &spec, config, &args);
+        let _ = std::fs::remove_dir_all(directory);
+        output
+    };
+    for (test, operator) in [("counted", "+"), ("counted-lambda", "LAMBDA a, b : a + b")] {
+        let conjunct = format!("TLCGetAndSet(1, {operator}, 1, 0) >= 0");
+        let text = stdout(&check(test, "x, k", &conjunct, "x' = x"));
+        let start = text.find("Error: Invariant").unwrap_or_default();
+        let counts: Vec<&str> = text[start..]
+            .lines()
+            .filter(|line| line.parse::<u32>().is_ok())
+            .collect();
+        assert_eq!(counts, ["6", "6", "9", "9"], "{operator}: {text}");
+    }
+    // A state that holds the count is none of the states TLC walks again, where TLC fails with a
+    // NullPointerException.
+    let output = check(
+        "counted-state",
+        "x, y, k",
+        "y = TLCGetAndSet(1, +, 1, 0)",
+        "x' = x /\\ y' = y",
     );
-    let _ = std::fs::remove_dir_all(directory);
-    let text = stdout(&output);
-    let start = text.find("Error: Invariant").unwrap_or_default();
-    let counts: Vec<&str> = text[start..]
-        .lines()
-        .filter_map(|line| line.strip_prefix("<<\"count\", ")?.strip_suffix(">>"))
-        .collect();
-    assert_eq!(counts, ["8", "8", "12", "12"], "{text}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "tla-next: not native yet: no initial state is the trace's first\n"
+    );
 }
