@@ -84,7 +84,3 @@ pub struct Clause {
 }
 
 pub type ClauseRef = Rc<Clause>;
-
-pub fn is_ineq_atom(atom: &Atom) -> bool {
-    matches!(atom, Atom::Ineq(_))
-}

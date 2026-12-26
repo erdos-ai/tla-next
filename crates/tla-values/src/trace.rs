@@ -35,43 +35,6 @@ impl From<Bail> for Failure {
     }
 }
 
-/// Every operation `perform` knows, as the trace names them.
-pub const OPERATIONS: [&str; 33] = [
-    "resetStore",
-    "rankStrings",
-    "int",
-    "str",
-    "model",
-    "compare",
-    "equals",
-    "setOf",
-    "setOfRange",
-    "setOfSorted",
-    "setOfSortedRange",
-    "isMember",
-    "union",
-    "intersection",
-    "difference",
-    "isSubset",
-    "withElement",
-    "tupleOf",
-    "tupleOfRange",
-    "recordOf",
-    "functionOfSorted",
-    "functionOverSet",
-    "functionOf",
-    "findKey",
-    "apply",
-    "except",
-    "exceptAt",
-    "applyField",
-    "domainOf",
-    "sliceTuple",
-    "concatTuples",
-    "appendTuple",
-    "getValueCount",
-];
-
 struct Arguments<'a> {
     name: &'a str,
     values: &'a [Argument],

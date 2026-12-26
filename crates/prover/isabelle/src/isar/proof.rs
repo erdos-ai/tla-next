@@ -15,10 +15,6 @@ use crate::pure::thm::{Instantiation, Thm, assume, instantiate};
 use super::statement::Statement;
 
 /// Goal.init: C ==> #C.
-pub fn init_goal(statement: &Statement) -> Res<Thm> {
-    init_prop(&statement.conclusion)
-}
-
 pub(super) fn init_prop(prop: &Term) -> Res<Thm> {
     instantiate(
         &[Instantiation {

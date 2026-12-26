@@ -108,10 +108,6 @@ pub fn mk_auto_tac(context: &ClasimpContext, depth: i32, nodup_depth: i32) -> Re
     ]))
 }
 
-pub fn auto_tac(context: &ClasimpContext) -> Res<Tactic> {
-    mk_auto_tac(context, 4, 2)
-}
-
 /// force_tac: aims to solve the goal outright, with clarify, the simplifier and best-first search.
 pub fn force_tac(context: &ClasimpContext, atomize_rules: &[Thm]) -> Res<GoalTactic> {
     let classical = addss(context);

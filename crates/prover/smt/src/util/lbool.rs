@@ -11,10 +11,6 @@ pub enum LBool {
 }
 
 impl LBool {
-    pub fn from_bool(value: bool) -> LBool {
-        if value { LBool::True } else { LBool::False }
-    }
-
     pub fn to_i8(self) -> i8 {
         self as i8
     }

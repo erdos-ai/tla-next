@@ -1355,10 +1355,6 @@ impl Rewriter {
             .rewrite_with_bindings(m, &mut self.cfg, expr, bindings)
     }
 
-    pub fn release_result(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
-        self.engine.set_last_result(m, -1)
-    }
-
     /// updt_params with elim_and, which asserted_formulas turns on after NNF. The caller resets the
     /// rewriter.
     pub fn set_eliminating_and(&mut self, is_eliminating_and: bool) {

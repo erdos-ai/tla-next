@@ -284,14 +284,6 @@ pub fn find_accepted_with_spill(
 /// evaluated each time TLC evaluates it: those evaluations, in TLC's order, or why the checker
 /// doesn't follow TLC, as at an atom the engine didn't answer or at a node that accepts every
 /// behavior, where TLC's search stops.
-pub fn added_events(
-    formula: &Formula,
-    graph: &Graph<'_>,
-    tables: &[Option<&[u8]>],
-) -> Result<Vec<Event>, Declined> {
-    added_events_with_spill(formula, graph, tables, None)
-}
-
 pub fn added_events_with_spill(
     formula: &Formula,
     graph: &Graph<'_>,
@@ -432,14 +424,6 @@ pub fn may_accept(formula: &Formula) -> bool {
 /// The first atom the engine didn't answer that TLC evaluates as it adds the states the search
 /// expanded to the behavior graphs, where it may fail, unless TLC stops first at a node that
 /// accepts every behavior.
-pub fn find_unanswered(
-    formula: &Formula,
-    graph: &Graph<'_>,
-    tables: &[Option<&[u8]>],
-) -> Option<Unanswered> {
-    find_unanswered_with_spill(formula, graph, tables, None)
-}
-
 pub fn find_unanswered_with_spill(
     formula: &Formula,
     graph: &Graph<'_>,
