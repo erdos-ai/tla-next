@@ -823,7 +823,8 @@ impl<State> PrefixTable<State> {
 struct MappedPrefix<State> {
     state: State,
     hyp: Option<Hyp>,
-    parent: Option<Weak<MappedPrefix<State>>>,
+    /// How many hypotheses the prefix maps to.
+    size: usize,
     next: RefCell<PrefixTable<State>>,
 }
 
@@ -832,6 +833,10 @@ struct MappedPrefix<State> {
 /// must depend on the keys up to it alone, and the step on the input, its key, and the state.
 pub struct ContextMap<State, Step> {
     empty: Rc<MappedPrefix<State>>,
+    /// The keys mapped last, which the next context mostly starts with, each with the prefix it
+    /// ends, and the hypotheses they map to. A weak key keeps its address from being reused.
+    path: Vec<(Weak<HypNode>, Rc<MappedPrefix<State>>)>,
+    context: Vec<Hyp>,
     step: Step,
 }
 
@@ -848,49 +853,59 @@ impl<State: Clone, Step: FnMut(&State, &Hyp, &Hyp) -> Result<(State, Option<Hyp>
             empty: Rc::new(MappedPrefix {
                 state: initial,
                 hyp: None,
-                parent: None,
+                size: 0,
                 next: RefCell::new(PrefixTable::new()),
             }),
+            path: Vec::new(),
+            context: Vec::new(),
             step,
         }
     }
 
     pub fn clear(&mut self) {
         self.empty.next.replace(PrefixTable::new());
+        self.path.clear();
+        self.context.clear();
     }
 
     /// Maps `keys`, with `inputs` (the keys themselves by default) as what each step reads.
     pub fn map(&mut self, keys: &[Hyp], inputs: Option<&[Hyp]>) -> Result<MappedContext<State>> {
         let inputs = inputs.unwrap_or(keys);
-        let mut prefix = self.empty.clone();
-        for (index, key) in keys.iter().enumerate() {
+        let shared = self
+            .path
+            .iter()
+            .zip(keys)
+            .take_while(|((known, _), key)| known.as_ptr() == Rc::as_ptr(key))
+            .count();
+        self.path.truncate(shared);
+        let mut prefix = self
+            .path
+            .last()
+            .map_or_else(|| self.empty.clone(), |(_, prefix)| prefix.clone());
+        self.context.truncate(prefix.size);
+        for (key, input) in keys.iter().zip(inputs).skip(shared) {
             let known = prefix.next.borrow().get(key);
-            if let Some(known) = known {
-                prefix = known;
-                continue;
-            }
-            let (state, hyp) = (self.step)(&prefix.state, &inputs[index], key)?;
-            let mapped = Rc::new(MappedPrefix {
-                state,
-                hyp,
-                parent: Some(Rc::downgrade(&prefix)),
-                next: RefCell::new(PrefixTable::new()),
-            });
-            prefix.next.borrow_mut().insert(key, mapped.clone());
+            let mapped = match known {
+                Some(known) => known,
+                None => {
+                    let (state, hyp) = (self.step)(&prefix.state, input, key)?;
+                    let mapped = Rc::new(MappedPrefix {
+                        state,
+                        size: prefix.size + usize::from(hyp.is_some()),
+                        hyp,
+                        next: RefCell::new(PrefixTable::new()),
+                    });
+                    prefix.next.borrow_mut().insert(key, mapped.clone());
+                    mapped
+                }
+            };
+            self.context.extend(mapped.hyp.clone());
+            self.path.push((Rc::downgrade(key), mapped.clone()));
             prefix = mapped;
         }
-        let mut context = Vec::new();
-        let mut current = Some(prefix.clone());
-        while let Some(node) = current {
-            if let Some(hyp) = &node.hyp {
-                context.push(hyp.clone());
-            }
-            current = node.parent.as_ref().and_then(Weak::upgrade);
-        }
-        context.reverse();
         Ok(MappedContext {
             state: prefix.state.clone(),
-            context,
+            context: self.context.clone(),
         })
     }
 }
@@ -1571,6 +1586,7 @@ impl<Key, Value: Clone> Default for IdentityCache<Key, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::ObligationError;
 
     #[test]
     fn children_are_those_map_children_maps() -> Result<()> {
@@ -1613,6 +1629,67 @@ mod tests {
         assert_eq!(Rc::strong_count(&first), 1);
         assert_eq!(Rc::strong_count(&second), 1);
         Ok(())
+    }
+
+    #[test]
+    fn context_map_agrees_with_mapping_each_context_anew() {
+        // The state is the names so far. A step drops "d" and fails at "f" after an odd count.
+        let step = |state: &Vec<String>, input: &Hyp, _: &Hyp| {
+            let name = get_hyp_name(input).unwrap_or_default().to_owned();
+            if name == "f" && state.len() % 2 == 1 {
+                return Err(ObligationError::proof(state.join(" ")));
+            }
+            let is_kept = name != "d";
+            let next = state.iter().cloned().chain([name]).collect();
+            Ok((next, is_kept.then(|| input.clone())))
+        };
+        let get_keys =
+            || ["a", "b", "c", "d", "d", "f"].map(|name| get_fresh(name, Level::Constant, 0));
+        let mut keys = get_keys();
+        let mut random = 1_u64;
+        let mut pick = |count: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            usize::try_from(random % count as u64).unwrap_or(0)
+        };
+        let mut map = ContextMap::new(Vec::new(), step);
+        let mut context: Vec<Hyp> = Vec::new();
+        let (mut mapped_count, mut failed_count) = (0, 0);
+        for round in 0..3_000 {
+            match round % 500 {
+                0 => map.clear(),
+                250 => {
+                    context.clear();
+                    keys = get_keys();
+                }
+                _ => {}
+            }
+            context.truncate(pick(context.len() + 1));
+            for _ in 0..pick(4) {
+                context.push(keys[pick(keys.len())].clone());
+            }
+            let expected =
+                map_accumulate(Vec::new(), &context, |state, hyp| step(&state, hyp, hyp));
+            match (map.map(&context, None), expected) {
+                (Ok(mapped), Ok((state, hyps))) => {
+                    mapped_count += 1;
+                    assert_eq!(mapped.state, state);
+                    let addresses =
+                        |hyps: Vec<Hyp>| hyps.iter().map(Rc::as_ptr).collect::<Vec<_>>();
+                    let hyps = hyps.into_iter().flatten().collect();
+                    assert_eq!(addresses(mapped.context), addresses(hyps));
+                }
+                (Err(error), Err(expected)) => {
+                    failed_count += 1;
+                    assert_eq!(error.message(), expected.message());
+                }
+                (mapped, expected) => {
+                    panic!("{} against {}", mapped.is_ok(), expected.is_ok());
+                }
+            }
+        }
+        assert!(mapped_count > 100 && failed_count > 100);
     }
 
     #[test]
