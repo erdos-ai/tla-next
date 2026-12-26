@@ -7,8 +7,8 @@ use crate::eval::Predicate;
 use crate::print::{format_pretty, format_value, print_order};
 use crate::value::{
     Class, Evaluated, Lazy, SetClass, Value, are_plain_atoms, compare, elements, equals, fail,
-    fail_coded, fail_runtime, failing_comparisons, find_key, is_enumerable, mark_unnormalized,
-    print_failure, set_of, unnormalized, unsorted_failure,
+    fail_coded, fail_runtime, failing_comparisons, find_key, is_enumerable, is_same,
+    mark_unnormalized, print_failure, set_of, unnormalized, unsorted_failure,
 };
 
 pub(crate) const UNION_NON_SET: &str = "enumerated the union of a value that isn't a set";
@@ -64,6 +64,82 @@ pub(crate) fn unordered<T>(print: impl FnOnce() -> T) -> T {
 
 pub(crate) fn combination_sort_failures() -> usize {
     COMBINATION_SORT_FAILURES.with(std::cell::Cell::get)
+}
+
+/// The elements of a set that may be the same as `target`, by `is_same`: of a set of subsets,
+/// functions, records or tuples at most the one built of the parts of `target`, as `elements`
+/// builds it, and of any other all its elements.
+pub(crate) fn elements_like(set: &Value, target: &Value) -> Evaluated<Rc<Vec<Value>>> {
+    let Value::Lazy(lazy) = set else {
+        return elements(set);
+    };
+    if is_empty_by_argument(set) || has_null_parts(lazy)? {
+        return elements(set);
+    }
+    let same = |set: &Value, target: &Value| -> Evaluated<Option<Value>> {
+        Ok(elements_like(set, target)?
+            .iter()
+            .find(|element| is_same(element, target))
+            .cloned())
+    };
+    let element = match (&***lazy, target) {
+        (Lazy::Subset(base), Value::Set(members)) => {
+            cardinality(base)?;
+            count_ordered_walk();
+            let mut members = members.iter().peekable();
+            let subset = elements(base)?
+                .iter()
+                .filter(|element| members.next_if(|member| is_same(element, member)).is_some())
+                .cloned()
+                .collect();
+            Some(Value::set(subset))
+        }
+        (Lazy::Product(factors), Value::Function(tuple)) if factors.len() == tuple.range.len() => {
+            let parts: Option<Vec<Value>> = std::iter::zip(factors, &tuple.range)
+                .map(|(factor, value)| same(factor, value))
+                .collect::<Evaluated<_>>()?;
+            parts.map(Value::tuple)
+        }
+        (Lazy::RecordSet(fields, _), Value::Function(record))
+            if fields.len() == record.range.len() =>
+        {
+            let parts: Option<Vec<Value>> = std::iter::zip(fields, &record.range)
+                .map(|((_, set), value)| same(set, value))
+                .collect::<Evaluated<_>>()?;
+            let names = fields.iter().map(|(name, _)| Value::Str(Rc::clone(name)));
+            parts.map(|values| Value::function(names.collect(), values, Class::Record))
+        }
+        (Lazy::FunctionSet(domain, range), Value::Function(function))
+            if matches!(domain, Value::Set(_) | Value::Interval(..))
+                && !function.range.is_empty() =>
+        {
+            let keys = elements(domain)?;
+            let parts: Option<Vec<Value>> = function
+                .range
+                .iter()
+                .map(|value| same(range, value))
+                .collect::<Evaluated<_>>()?;
+            parts
+                .filter(|values| values.len() == keys.len())
+                .map(|values| function_over(domain, &keys, values))
+        }
+        _ => return elements(set),
+    };
+    Ok(Rc::new(element.into_iter().collect()))
+}
+
+// A function over an interval keeps it as its domain. Any other is a `FcnRcdValue` over the domain
+// TLC normalized, which it holds as normalized (`Enumerator`, `FcnProduct`:
+// `new FcnRcdValue(dom, elems, true)`), so it searches its keys in that order.
+fn function_over(domain_set: &Value, domain: &[Value], values: Vec<Value>) -> Value {
+    if let Value::Interval(low, _, _) = domain_set {
+        return Value::over_interval(*low, values, Class::Plain);
+    }
+    let function = Value::function(domain.to_vec(), values, Class::Plain);
+    if let Value::Function(built) = &function {
+        built.search.set(crate::value::Search::Sorted);
+    }
+    function
 }
 
 pub fn enumerate(lazy: &Lazy) -> Evaluated<Vec<Value>> {
@@ -248,21 +324,12 @@ fn enumerate_lazy(
                 .map(|_| elements(range))
                 .collect::<Evaluated<Vec<_>>>()?;
             let tuples = product(&ranges)?;
-            // A function over an interval keeps it as its domain. Any other is a `FcnRcdValue`
-            // over the domain TLC normalized, which it holds as normalized (`Enumerator`,
-            // `FcnProduct`: `new FcnRcdValue(dom, elems, true)`), so it searches its keys in
-            // that order.
-            let build = |values: Vec<Value>| match domain_set {
-                Value::Interval(low, _, _) => Value::over_interval(*low, values, Class::Plain),
-                _ => {
-                    let function = Value::function(domain.to_vec(), values, Class::Plain);
-                    if let Value::Function(built) = &function {
-                        built.search.set(crate::value::Search::Sorted);
-                    }
-                    function
-                }
-            };
-            finish_product(tuples.into_iter().map(build).collect())
+            finish_product(
+                tuples
+                    .into_iter()
+                    .map(|values| function_over(domain_set, &domain, values))
+                    .collect(),
+            )
         }
         Lazy::RecordSet(fields, _) => {
             let sets = component_elements(fields.iter().map(|(_, set)| set), |index, set| {

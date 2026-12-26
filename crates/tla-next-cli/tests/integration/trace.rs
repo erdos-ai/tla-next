@@ -272,3 +272,53 @@ fn checks_the_other_specs_after_declining_a_counterexample() {
     );
     std::fs::remove_dir_all(directory).expect("removed");
 }
+
+// What the binary prints from its report of a violation on.
+fn violation_of(test: &str, definitions: &str, init: &str, invariant: &str) -> String {
+    let spec = format!(
+        "---- MODULE Start ----\nEXTENDS Integers, TLC\nVARIABLES x, y, n\n{definitions}\nInit == n = 0 /\\ {init}\nNext == n < 1 /\\ n' = n + 1 /\\ UNCHANGED <<x, y>>\nInv == {invariant}\n====\n"
+    );
+    let config = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (output, directory) = run_spec(test, &spec, config, &["-noTE", "-seed", "1", "-fp", "0"]);
+    let _ = std::fs::remove_dir_all(directory);
+    let text = stdout(&output);
+    let start = text.find("Error: Invariant").unwrap_or_default();
+    text[start..].to_owned()
+}
+
+#[test]
+fn finds_the_initial_state_of_a_trace_in_a_set_too_large_to_build() {
+    // Each set has more than 2^20 elements (TLC at d8fb231).
+    for (test, set, value) in [
+        ("functions", "[1..4 -> 0..32]", "<<0, 0, 0, 5>>"),
+        (
+            "records",
+            "[b : 0..1023, a : 0..1024]",
+            "[b |-> 0, a |-> 5]",
+        ),
+        ("tuples", "(0..1023) \\X (0..1024)", "<<0, 5>>"),
+    ] {
+        let init = format!("x \\in {set} /\\ y = 0");
+        let text = violation_of(test, "", &init, &format!("x # {value}"));
+        let expected = format!(
+            "Error: Invariant Inv is violated by the initial state:\n/\\ n = 0\n/\\ x = {value}\n/\\ y = 0\n\nFinished in "
+        );
+        assert!(text.starts_with(&expected), "{set}: {text}");
+    }
+}
+
+#[test]
+fn shows_again_what_the_initial_predicate_shows_of_every_state() {
+    // TLC walks all the initial states again for the trace (`Tool.getState`), and shows again
+    // what the predicate shows of each (TLC at d8fb231).
+    let constant = "Shown == PrintT(\"shown\") /\\ TLCGet(\"level\") >= 0";
+    for (test, definitions, conjunct) in [
+        ("print", "", "PrintT(\"shown\")"),
+        ("print-definition", constant, "Shown"),
+    ] {
+        let init = format!("x \\in 1..4 /\\ {conjunct} /\\ y = 0");
+        let text = violation_of(test, definitions, &init, "n < 1 \\/ x # 2");
+        assert!(text.contains("State 2: <Next"), "{test}: {text}");
+        assert_eq!(text.matches("\"shown\"").count(), 4, "{test}: {text}");
+    }
+}

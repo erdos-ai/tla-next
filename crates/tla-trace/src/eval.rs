@@ -1103,7 +1103,9 @@ pub struct Evaluator<'ir> {
     pub next_level: Option<i32>,
     pub printed: Vec<crate::OutputEvent>,
     has_uninitialized_literals: bool,
-    pub target: Option<Vec<Value>>,
+    /// The state a walk looks for, whose assignments of other values the walk passes over; none
+    /// for a variable whose value the walk is to compare itself.
+    pub target: Option<Vec<Option<Value>>>,
     pub(crate) is_enabling: bool,
     /// The function application the walk tests, and whether it walks the initial predicate:
     /// `getInitStates`, `getNextStates` and `enabled` word a non-function applied there apart.
@@ -12092,11 +12094,21 @@ impl<'ir> Evaluator<'ir> {
     // one TLC evaluates once, a constant definition without parameters. A builtin passed as an
     // operator argument may be one.
     pub(crate) fn has_effect(&self, node: NodeId, context: &Context) -> bool {
-        self.may_reach_in(node, context, &|kind, ir| {
-            matches!(kind, NodeKind::Identifier(name) | NodeKind::Apply { name, .. }
-                if !name.is_local
-                    && matches!(name.resolution, Resolution::Builtin(index)
-                        if EFFECTS.contains(&&*ir.texts[ir.builtins[index as usize].name as usize])))
+        self.may_reach_in(node, context, false, &|kind, ir| {
+            names_builtin(kind, ir, EFFECTS)
+        })
+    }
+
+    /// Whether evaluating an expression may show or read more than its states: an effect
+    /// (`has_effect`) or a warning, in it or in any definition it names, a constant one too, which
+    /// TLC evaluates again where it failed as TLC started.
+    pub(crate) fn may_show(&self, node: NodeId, context: &Context) -> bool {
+        let is_warning_enabled = self.ir.model.is_warning_enabled;
+        self.may_reach_in(node, context, true, &|kind, ir| {
+            names_builtin(kind, ir, EFFECTS)
+                || names_builtin(kind, ir, &["AssertEq", "Trace"])
+                || is_warning_enabled
+                    && matches!(kind, NodeKind::Unchanged(_) | NodeKind::Except { .. })
         })
     }
 
@@ -12104,7 +12116,7 @@ impl<'ir> Evaluator<'ir> {
     // `has_effect` walks it. TLC evaluates such a body as an action where an action applies the
     // function (`getNextStates`' OPCODE_fa), which the replay of its value doesn't follow.
     fn may_prime(&self, node: NodeId, context: &Context) -> bool {
-        self.may_reach_in(node, context, &|kind, _| {
+        self.may_reach_in(node, context, false, &|kind, _| {
             matches!(
                 kind,
                 NodeKind::Prime(_) | NodeKind::Unchanged(_) | NodeKind::Enabled(_)
@@ -12113,12 +12125,14 @@ impl<'ir> Evaluator<'ir> {
     }
 
     // Whether an expression, or a definition, an operator argument or a LET definition it names,
-    // as `context` binds them, holds a node `is_met` takes, but in a constant definition without
-    // parameters TLC evaluates once. A builtin passed as an operator argument may be any.
+    // as `context` binds them, holds a node `is_met` takes, but, unless `follows_constants`, in a
+    // constant definition without parameters TLC evaluates once. A builtin passed as an operator
+    // argument may be any.
     fn may_reach_in(
         &self,
         node: NodeId,
         context: &Context,
+        follows_constants: bool,
         is_met: &dyn Fn(&NodeKind, &Ir) -> bool,
     ) -> bool {
         let mut seen = HashSet::new();
@@ -12160,7 +12174,8 @@ impl<'ir> Evaluator<'ir> {
                     Resolution::Builtin(_) => {}
                     Resolution::Definition(index) => {
                         let definition = self.ir.definitions[index as usize];
-                        let is_evaluated_once = matches!(&self.definition(definition).form,
+                        let is_evaluated_once = !follows_constants
+                            && matches!(&self.definition(definition).form,
                             DefinitionForm::Operator(params) if params.is_empty())
                             && !self
                                 .can_read(self.definition(definition).body, &Context::default());
@@ -19083,6 +19098,14 @@ const EFFECTS: &[&str] = &[
     "IOEnvExecTemplate",
     "IOEnv",
 ];
+
+// Whether an expression applies or names one of the builtins `names` lists.
+fn names_builtin(kind: &NodeKind, ir: &Ir, names: &[&str]) -> bool {
+    matches!(kind, NodeKind::Identifier(name) | NodeKind::Apply { name, .. }
+        if !name.is_local
+            && matches!(name.resolution, Resolution::Builtin(index)
+                if names.contains(&&*ir.texts[ir.builtins[index as usize].name as usize])))
+}
 
 /// The builtins of `EFFECTS` but those whose effect the startup sees run: Print, PrintT,
 /// RandomElement, RandomSubset and TLCSet.
