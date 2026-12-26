@@ -193,7 +193,7 @@ pub(crate) fn set_bound_exceeded() -> EvalError {
 
 /// A string or a model value's name, with TLC's rank of it: the order TLC interned the text in,
 /// or -1 for a text the evaluator doesn't rank, which TLC made as it searched.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Text {
     pub units: Box<[u16]>,
     pub rank: i32,
@@ -1143,6 +1143,15 @@ pub(crate) fn preserving_set_normalization<T>(run: impl FnOnce() -> T) -> T {
     IS_JOURNALING.set(true);
     let _restore = Restore;
     run()
+}
+
+pub(crate) fn is_journaling() -> bool {
+    IS_JOURNALING.get()
+}
+
+/// How many times a set normalized was held as written again.
+pub(crate) fn reheld() -> u64 {
+    REHELD.get()
 }
 
 fn journal_normalized(set: &Rc<Set>, written: Written) {

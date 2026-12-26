@@ -1,0 +1,59 @@
+exit 13
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module M
+Linting of module M
+Implied-temporal checking--satisfiability problem has 2 branches.
+Computing initial states...
+Checking 2 branches of temporal properties for the complete state space with 12 total distinct states at ({time})
+Error: Temporal property Settles was violated.
+
+Error: The following behavior constitutes a counter-example:
+
+State 1: <Initial predicate>
+/\ at = 0
+/\ held = {}
+/\ n = 0
+/\ trail = <<>>
+/\ pair = -4180
+
+State 2: <Move line 20, col 5 to line 23, col 24 of module M>
+/\ at = 1
+/\ held = {b}
+/\ n = 0
+/\ trail = <<b>>
+/\ pair = -6764
+
+State 3: <Move line 20, col 5 to line 23, col 24 of module M>
+/\ at = 2
+/\ held = {b, c}
+/\ n = 0
+/\ trail = <<b, c>>
+/\ pair = -10945
+
+State 4: <Move line 20, col 5 to line 23, col 24 of module M>
+/\ at = 3
+/\ held = {a, b, c}
+/\ n = 0
+/\ trail = <<b, c, a>>
+/\ pair = -17710
+
+State 5: <Turn line 24, col 9 to line 24, col 51 of module M>
+/\ at = 1
+/\ held = {a, b, c}
+/\ n = 0
+/\ trail = <<b>>
+/\ pair = -6764
+
+State 6: <Move line 20, col 5 to line 23, col 24 of module M>
+/\ at = 2
+/\ held = {a, b, c}
+/\ n = 0
+/\ trail = <<b, c>>
+/\ pair = -10945
+
+Back to state 4: <Move line 20, col 5 to line 23, col 24 of module M>
+
+12 states generated, 6 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 6.
