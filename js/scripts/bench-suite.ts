@@ -23,6 +23,8 @@ interface SuiteModel {
   config: string;
   style: string;
   isUsingLibrary?: boolean;
+  // Runs TLC and TLA Next as a user does by default, without -nowarning.
+  isWarningEnabled?: boolean;
   expected?: ExpectedResult;
 }
 
@@ -185,7 +187,7 @@ const parseTlaRsOutput = (stdout: string, stderr: string): Outcome => {
 const getTlcOptions = (workers: string, model: SuiteModel, metadataDirectory: string) => [
   "-workers",
   workers,
-  "-nowarning",
+  ...(model.isWarningEnabled ? [] : ["-nowarning"]),
   "-seed",
   String(TLC_SEED),
   "-fp",

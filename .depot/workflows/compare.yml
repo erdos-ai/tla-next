@@ -1,8 +1,8 @@
 # Times this commit's TLA Next against another commit's (main by default) on one machine: both
 # builds' binaries, the JIT one on the TypeScript and the Rust engine and the one Bun compiles ahead
-# of time, take turns on each model of js/scripts/bench-suite.json, and each must
-# agree with TLC's recorded result where there is one. Run it by hand, or with depot ci run on a
-# branch, to see what a change does to speed. It holds no credential.
+# of time, take turns on each model of a suite in js/scripts (bench-suite.json by default), and
+# each must agree with TLC's recorded result where there is one. Run it by hand, or with depot ci
+# run on a branch, to see what a change does to speed. It holds no credential.
 name: Compare
 "on":
   workflow_dispatch:
@@ -13,6 +13,9 @@ name: Compare
       runs:
         description: Interleaved runs of each build on each model
         default: "7"
+      suite:
+        description: The list of models beside bench-suite.ts, such as bench-default.json
+        default: bench-suite.json
       filter:
         description: Only the models whose id contains this text
         default: ""
@@ -63,6 +66,7 @@ jobs:
       - name: Compare
         env:
           RUNS: ${{ inputs.runs || '7' }}
+          SUITE: ${{ inputs.suite || 'bench-suite.json' }}
           FILTER: ${{ inputs.filter || '' }}
         run: |
           set -euo pipefail
@@ -78,7 +82,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/compare"
           cd js
           status=0
-          bun scripts/bench-suite.ts --runs "$RUNS" --checkers tla-next,tla-next-base,tla-next-aot,tla-next-base-aot \
+          bun scripts/bench-suite.ts --suite "$SUITE" --runs "$RUNS" --checkers tla-next,tla-next-base,tla-next-aot,tla-next-base-aot \
             ${FILTER:+--filter "$FILTER"} \
             --out "$RUNNER_TEMP/compare/results.json" \
             --markdown "$RUNNER_TEMP/compare/results.md" || status=$?

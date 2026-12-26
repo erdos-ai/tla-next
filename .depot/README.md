@@ -89,8 +89,9 @@ npmjs.com only allows binding a Trusted Publisher after a package exists:
 `workflows/benchmark.yml` runs `js/scripts/bench-suite.ts` on
 one `depot-ubuntu-24.04-4` machine (4 CPUs, 16 GB): the three specs in
 `benchmarks/` and fifteen models from the pinned corpora, 1
-thousand to 724 thousand distinct states, listed in `js/scripts/bench-suite.json`. The
-checkers:
+thousand to 724 thousand distinct states, listed in `js/scripts/bench-suite.json`. Those run
+with `-nowarning`; the models of `bench-default.json` run as a user does by default, with
+TLC's warnings on. The checkers:
 
 | Checker | What runs | Pinned by |
 | --- | --- | --- |
