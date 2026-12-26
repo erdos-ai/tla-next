@@ -7633,6 +7633,117 @@ IsSimpleCycle(S, r) ==
         get_found(&ir, &settings);
     }
 
+    #[test]
+    fn keys_an_expression_by_a_name_it_reads_behind_a_condition() {
+        // Evaluating V takes 90 calls no table keeps, in each of 1,515 states, and b has two
+        // values.
+        let ir = lower(
+            "Behind",
+            "---- MODULE Behind ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nSm(p, q) == Cardinality({k \\in 1..90 : k * k = p + q})\nV == LET b == Sm(x + y, z) % 2\n     IN Cardinality({k \\in 1..3 : k < 5 /\\ Long(30, k, b, k, k, k, k) > 2})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 3 /\\ z' = (z + 1) % 101\nInv == V < 8\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        let settings = Settings {
+            test_evaluations: Some(5_000),
+            ..Settings::default()
+        };
+        get_found(&ir, &settings);
+    }
+
+    #[test]
+    fn keys_an_expression_by_a_name_it_seldom_reads() {
+        // Evaluating V takes 90 calls no table keeps in one of every `period` states, and none in
+        // the others. b has three values.
+        for (period, count, evaluations) in [(6, 66, 10_000), (200, 200, 1_000)] {
+            let ir = lower(
+                "Seldom",
+                &format!(
+                    "---- MODULE Seldom ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nV == LET b == Cardinality({{Q \\in SUBSET (1..3) : Cardinality(Q) > (x + y) % 3}})\n     IN IF z % {period} # 0 THEN 0 ELSE Cardinality({{k \\in 1..3 : Long(30, k, b, k, k, k, k) > 2}})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 61 /\\ z' = (z + 1) % {count}\nInv == V < 8\n====\n"
+                ),
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            );
+            let settings = Settings {
+                test_evaluations: Some(evaluations),
+                ..Settings::default()
+            };
+            get_found(&ir, &settings);
+        }
+    }
+
+    #[test]
+    fn keys_an_expression_by_a_name_that_is_the_empty_set() {
+        // Evaluating V takes 90 calls no table keeps, in each of 1,515 states. p is always empty,
+        // and b has two values.
+        for others in ["", "c == Sm(z, y) % 2"] {
+            let ir = lower(
+                "Empty",
+                &format!(
+                    "---- MODULE Empty ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nSm(p, q) == Cardinality({{k \\in 1..90 : k * k = p + q}})\nLate(a, b) == UNION {{{{k}} : k \\in {{j \\in 1..90 : j * j > 20000 + a + b}}}}\nV == LET p == Late(x, y)\n         b == Sm(x + y, z) % 2\n         {others}\n     IN Cardinality({{k \\in 1..3 : k < 5 /\\ (k \\in p \\/ k + 1 \\in p \\/ Long(30, k, b, k, k, k, k) > 2{})}})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 3 /\\ z' = (z + 1) % 101\nInv == V < 8\n====\n",
+                    if others.is_empty() {
+                        ""
+                    } else {
+                        " \\/ c = 1 \\/ c + k = 9"
+                    }
+                ),
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            );
+            let settings = Settings {
+                test_evaluations: Some(5_000),
+                ..Settings::default()
+            };
+            get_found(&ir, &settings);
+        }
+    }
+
+    #[test]
+    fn keys_an_expression_by_a_light_name_it_leaves_unread() {
+        // Evaluating V takes 90 calls no table keeps, in each of 1,515 states. It never reads p,
+        // which has five values, each found in a few steps.
+        for name in [
+            r"p == {j + 1 : j \in {j \in {1, 2, 3, 4} : j < (x + 5 * z) % 5}}",
+            r"p == {j + 1 : j \in 0..(x + 5 * z) % 5}",
+            r"p == LET less == {j \in {1, 2, 3, 4} : j < (x + 5 * z) % 5} IN {j + 1 : j \in less}",
+            r"p == LET Less(j) == j < (x + 5 * z) % 5 IN [j \in {1, 2, 3, 4} |-> Less(j)]",
+            r"Less(j) == j < (x + 5 * z) % 5 p == [j \in {1, 2, 3, 4} |-> Less(j)]",
+            r"p == LET less[j \in {1, 2, 3, 4}] == j < (x + 5 * z) % 5 IN [j \in {1, 2} |-> less[j]]",
+            r"less[j \in {1, 2, 3, 4}] == j < (x + 5 * z) % 5 p == [j \in {1, 2} |-> less[j]]",
+            r"p == {t[1] : t \in {1, 2, 3, 4} \X {(x + 5 * z) % 5}} \cup {(x + 5 * z) % 5}",
+            r"p == {r.a + r.b : r \in [a : {1, 2}, b : {(x + 5 * z) % 5}]}",
+            r"p == [j \in {1, 2} |-> j < (x + 5 * z) % 5] @@ (3 :> TRUE)",
+        ] {
+            let ir = lower(
+                "Light",
+                &format!(
+                    "---- MODULE Light ----\nEXTENDS Integers, FiniteSets, TLC\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nV == LET {name}\n     IN Cardinality({{k \\in 1..3 : Long(30, k, k, k, k, k, k) > 2 \\/ (k > 5 /\\ (k = p \\/ k + 1 = p))}})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 3 /\\ z' = (z + 1) % 101\nInv == V < 8\n====\n"
+                ),
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            );
+            let settings = Settings {
+                test_evaluations: Some(2_000),
+                ..Settings::default()
+            };
+            get_found(&ir, &settings);
+        }
+    }
+
+    #[test]
+    fn computes_no_name_for_a_key_that_its_expression_may_leave_unread() {
+        // Each evaluation of b takes 2,001 calls, in each of the states, and no state reads it.
+        for first in ["Dep(x, y)", "(x * 3 + y) % 7"] {
+            let ir = lower(
+                "Unread",
+                &format!(
+                    "---- MODULE Unread ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y\nRECURSIVE Dep(_, _)\nDep(n, v) == IF n = 0 THEN v ELSE Dep(n - 1, v)\nRECURSIVE Long(_, _, _)\nLong(n, p, q) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q)\nV == LET a == {first}\n         b == Long(2000, x, y)\n     IN Cardinality({{k \\in 1..3 : IF a > 100 THEN k < b \\/ k = b + 1 ELSE k < a}})\nInit == x = 0 /\\ y = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + x) % 7\nInv == V < 8\n====\n"
+                ),
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            );
+            let settings = Settings {
+                test_evaluations: Some(2_000),
+                ..Settings::default()
+            };
+            get_found(&ir, &settings);
+        }
+    }
+
     fn get_found_on_threads(name: &str, body: &str, config: &str) -> (String, String, usize) {
         let ir = lower(
             name,
