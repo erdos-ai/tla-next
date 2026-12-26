@@ -250,10 +250,6 @@ impl<'a> Compiler<'a> {
         }
         kind.children()
             .into_iter()
-            .chain(match kind {
-                NodeKind::SetFilter { bound, .. } => Some(bound.set),
-                _ => None,
-            })
             .all(|child| self.reads_next_at_keys(child, context, variable, keys))
     }
 
@@ -293,10 +289,6 @@ impl<'a> Compiler<'a> {
             && kind
                 .children()
                 .into_iter()
-                .chain(match kind {
-                    NodeKind::SetFilter { bound, .. } => Some(bound.set),
-                    _ => None,
-                })
                 .all(|child| self.is_next_free(child, seen))
     }
 

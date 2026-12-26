@@ -573,6 +573,16 @@ impl Context {
         }))))
     }
 
+    /// The context an ALIAS is evaluated in, where TLC binds TLCExt's Trace if the spec, or the
+    /// trace exploration spec's _TLCTrace, loads that module (`Tool.evalAlias`), which the
+    /// evaluator isn't told.
+    pub(crate) fn perhaps_bound(self) -> Context {
+        Context {
+            caller: self.caller.max(Held::Unknown),
+            ..self
+        }
+    }
+
     /// What TLC's `Context` holds where this context is: the caller's bindings, `@` of an EXCEPT
     /// (`EXCEPT_AT`), each bound name, operator argument, zero-arity LET definition
     /// (`evalImplLetInKind`'s `LazyValue`) and function definition. A LET operator with
@@ -5386,10 +5396,8 @@ impl<'ir> Evaluator<'ir> {
                 continue;
             }
             let kind = &arena[node as usize].kind;
-            match kind {
-                NodeKind::Reference(target) => pending.push(*target),
-                NodeKind::SetFilter { bound, .. } => pending.push(bound.set),
-                _ => {}
+            if let NodeKind::Reference(target) = kind {
+                pending.push(*target);
             }
             pending.extend(kind.children());
         }
@@ -5475,10 +5483,8 @@ impl<'ir> Evaluator<'ir> {
                     continue;
                 }
                 let kind = &arena[node as usize].kind;
-                match kind {
-                    NodeKind::Reference(target) => pending.push(*target),
-                    NodeKind::SetFilter { bound, .. } => pending.push(bound.set),
-                    _ => {}
+                if let NodeKind::Reference(target) = kind {
+                    pending.push(*target);
                 }
                 pending.extend(kind.children());
             }
@@ -6769,7 +6775,7 @@ impl<'ir> Evaluator<'ir> {
                     {
                         if !lambda.excepts.is_empty()
                             || matches!(lambda.domain, Value::Unsorted(_))
-                            || self.has_effect(lambda.body, &lambda.context)
+                            || self.shows_again(lambda.body, &lambda.context)
                         {
                             return fail(
                                 "a function TLC keeps lazy in an argument, used but applied",
@@ -7259,9 +7265,6 @@ impl<'ir> Evaluator<'ir> {
                         }
                     }
                 }
-            }
-            if let NodeKind::SetFilter { bound, .. } = kind {
-                pending.push((bound.set, within));
             }
             pending.extend(kind.children().into_iter().map(|child| (child, within)));
         }
@@ -10231,7 +10234,7 @@ impl<'ir> Evaluator<'ir> {
             [bound] if is_applied_directly && self.call_stack.is_some() && !self.is_174() => {
                 match bound.pattern {
                     Pattern::Name(name)
-                        if !self.has_effect(body, context) && !self.may_prime(body, context) =>
+                        if !self.shows_again(body, context) && !self.may_prime(body, context) =>
                     {
                         Some((bound.set, name))
                     }
@@ -11960,7 +11963,7 @@ impl<'ir> Evaluator<'ir> {
                     if kept
                         .as_ref()
                         .is_some_and(|(value, _)| is_kept_lazy_build(value))
-                        && self.has_effect(*bound_node, &inner)
+                        && self.shows_as_applied(*bound_node, &inner)
                     {
                         // A constructor of one name over a domain TLC can't reduce, which it
                         // keeps a FcnLambdaValue even where a use built it before
@@ -12008,7 +12011,7 @@ impl<'ir> Evaluator<'ir> {
         let Pattern::Name(name) = bound.pattern else {
             return Ok(None);
         };
-        let is_effected = self.has_effect(body, &inner);
+        let is_effected = self.shows_again(body, &inner);
         if let Some((cached, _)) = kept {
             // A function the evaluator built where TLC keeps it lazy, whose body TLC evaluates
             // again as it applies it.
@@ -12047,6 +12050,90 @@ impl<'ir> Evaluator<'ir> {
         Ok(Some(lambda))
     }
 
+    // Whether applying again a function TLC keeps lazy may show: its body, evaluated at the key
+    // each time, or its domain, asked for the key.
+    fn shows_as_applied(&self, function: NodeId, context: &Context) -> bool {
+        let shows = |node: NodeId, context: &Context| self.shows_again(node, context);
+        match self.kind(function) {
+            NodeKind::FunctionConstruction { bounds, body, .. } => {
+                shows(*body, context)
+                    || bounds
+                        .iter()
+                        .any(|bound| self.shows_as_tested(bound.set, context, &shows))
+            }
+            _ => shows(function, context),
+        }
+    }
+
+    // Whether evaluating an expression again for the same state or step may show: an effect
+    // (`has_effect`) but reading TLCGet("level"), which stays the same meanwhile.
+    fn shows_again(&self, node: NodeId, context: &Context) -> bool {
+        let is_level = |argument: &NodeId| {
+            matches!(self.kind(*argument),
+                NodeKind::String(text) if self.name(*text) == "level")
+        };
+        self.has_effect(node, context)
+            && self.reaches(node, &mut HashMap::new(), &|kind| match kind {
+                NodeKind::Apply { args, .. } if self.named_builtin(kind) == Some("TLCGet") => {
+                    !args.iter().all(is_level)
+                }
+                NodeKind::Subexpression(_) => true,
+                NodeKind::Identifier(name)
+                | NodeKind::Apply { name, .. }
+                | NodeKind::OperatorReference(name)
+                    if name.is_local =>
+                {
+                    lookup(&context.env, name.text).is_some()
+                }
+                _ => self
+                    .named_builtin(kind)
+                    .is_some_and(|name| EFFECTS.contains(&name)),
+            })
+    }
+
+    // Whether enumerating again a set evaluated before, or testing a member of it, may show, as
+    // `shows` tells of an expression evaluated again. TLC evaluates the set of a filter once, and
+    // the predicate too where it enumerates that set at once (`Reducible`), as it does a set
+    // enumeration or an interval; of any other it keeps a `SetPredValue`, which evaluates the
+    // predicate at each element it tests. So a filter's set shows again only through what it may
+    // hold unevaluated: another such filter, or a function.
+    fn shows_as_tested(
+        &self,
+        set: NodeId,
+        context: &Context,
+        shows: &dyn Fn(NodeId, &Context) -> bool,
+    ) -> bool {
+        let mut predicates = Vec::new();
+        let mut set = set;
+        while let NodeKind::SetFilter { bound, predicate } = self.kind(set) {
+            predicates.push(*predicate);
+            set = bound.set;
+        }
+        let is_reduced = match self.kind(set) {
+            NodeKind::SetEnumeration(_) => true,
+            NodeKind::Apply { name, .. } => {
+                matches!(name.resolution, Resolution::Builtin(_)) && self.name(name.text) == ".."
+            }
+            _ => false,
+        };
+        // A local name may stand for any expression.
+        let may_hold = |kind: &NodeKind| match kind {
+            NodeKind::SetFilter { .. }
+            | NodeKind::FunctionConstruction { .. }
+            | NodeKind::Subexpression(_) => true,
+            NodeKind::Identifier(name)
+            | NodeKind::Apply { name, .. }
+            | NodeKind::OperatorReference(name) => name.is_local,
+            _ => false,
+        };
+        !is_reduced
+            && predicates
+                .iter()
+                .any(|&predicate| shows(predicate, context))
+            || shows(set, context)
+                && (predicates.is_empty() || self.reaches(set, &mut HashMap::new(), &may_hold))
+    }
+
     // A constructor of one name over a set enumeration or an interval, written in place where TLC
     // keeps it lazy, with effects in its body: the FcnLambdaValue `OPCODE_fc` makes under
     // `EvalControl.KeepLazy`, which TLC applies, or updates by EXCEPT, without building it.
@@ -12068,7 +12155,7 @@ impl<'ir> Evaluator<'ir> {
         let Pattern::Name(name) = bound.pattern else {
             return Ok(None);
         };
-        if !self.has_effect(*body, context) || self.has_effect(bound.set, context) {
+        if !self.shows_again(*body, context) || self.has_effect(bound.set, context) {
             return Ok(None);
         }
         let (reads, captures) = (self.reads, self.captures);
@@ -17181,8 +17268,10 @@ impl<'ir> Evaluator<'ir> {
                     // enumeration is TLC's, the evaluator keeps the lazy set, which answers as it
                     // does; an operand that may have an effect isn't enumerated twice.
                     let is_enumerated = match &operands[0] {
-                        Operand::Node(node, _) => {
-                            !crate::split::may_have_effect(self, *node, &mut HashSet::new())
+                        Operand::Node(node, context) => {
+                            !self.shows_as_tested(*node, context, &|node, _| {
+                                crate::split::may_have_effect(self, node, &mut HashSet::new())
+                            })
                         }
                         Operand::Value(_) => false,
                     };

@@ -1963,7 +1963,7 @@ impl Compiler<'_> {
                 | NodeKind::Or(_) => (),
                 _ => return None,
             }
-            pending.extend(self.evaluated_children(node));
+            pending.extend(self.children(node));
         }
         Some(TerseOperand {
             expression,

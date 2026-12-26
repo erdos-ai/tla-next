@@ -23,6 +23,7 @@ mod distributed;
 mod distributed_cli;
 mod dump_trace;
 mod engine_parity;
+mod filter_sets;
 mod fingerprint;
 mod fingerprint_exception;
 mod front_constants;

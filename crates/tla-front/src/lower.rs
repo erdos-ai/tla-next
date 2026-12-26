@@ -7649,16 +7649,7 @@ impl<'a> CallReach<'a> {
             NodeKind::Definition(definition) => follow(self, definition.body),
             _ => false,
         };
-        let filtered = match kind {
-            NodeKind::SetFilter { bound, .. } => Some(bound.set),
-            _ => None,
-        };
-        let result = named
-            || kind
-                .children()
-                .into_iter()
-                .chain(filtered)
-                .any(|child| follow(self, child));
+        let result = named || kind.children().into_iter().any(|child| follow(self, child));
         self.open.remove(&node);
         if result {
             for unknown in self.pending.drain(mark..) {
@@ -7707,11 +7698,7 @@ impl<'a> CallReach<'a> {
             NodeKind::Definition(definition) => self.given_named(definition.body, seen, found),
             _ => {}
         }
-        let filtered = match kind {
-            NodeKind::SetFilter { bound, .. } => Some(bound.set),
-            _ => None,
-        };
-        for child in kind.children().into_iter().chain(filtered) {
+        for child in kind.children() {
             self.given_named(child, seen, found);
         }
     }

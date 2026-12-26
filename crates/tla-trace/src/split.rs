@@ -234,7 +234,6 @@ fn unread_startup(ir: &Ir) -> HashSet<NodeId> {
                     pending.push(ir.definitions[index as usize]);
                 }
             }
-            NodeKind::SetFilter { bound, .. } => pending.push(bound.set),
             _ => {}
         }
         pending.extend(kind.children());

@@ -3022,16 +3022,10 @@ impl<'a> Compiler<'a> {
                 args.iter()
                     .all(|&argument| self.is_only_function_applied(argument, name, uses))
             }
-            kind => {
-                let filtered = match kind {
-                    NodeKind::SetFilter { bound, .. } => Some(bound.set),
-                    _ => None,
-                };
-                kind.children()
-                    .into_iter()
-                    .chain(filtered)
-                    .all(|child| self.is_only_function_applied(child, name, uses))
-            }
+            kind => kind
+                .children()
+                .into_iter()
+                .all(|child| self.is_only_function_applied(child, name, uses)),
         }
     }
 
@@ -3162,7 +3156,7 @@ impl<'a> Compiler<'a> {
                     return true;
                 }
             }
-            nodes.extend(self.evaluated_children(node));
+            nodes.extend(self.children(node));
         }
         false
     }
@@ -3239,7 +3233,7 @@ impl<'a> Compiler<'a> {
             _ => {}
         }
         let reaches = self
-            .evaluated_children(node)
+            .children(node)
             .into_iter()
             .any(|child| self.may_reach_startup_definition_within(child, context, seen, bound));
         bound.truncate(depth);
@@ -3282,7 +3276,7 @@ impl<'a> Compiler<'a> {
                     }
                     _ => {}
                 }
-                nodes.extend(self.evaluated_children(node));
+                nodes.extend(self.children(node));
             }
             if is_open && reaching.insert(definition) {
                 pending.push(definition);
@@ -3330,7 +3324,7 @@ impl<'a> Compiler<'a> {
         };
         named
             || self
-                .evaluated_children(node)
+                .children(node)
                 .into_iter()
                 .any(|child| self.may_change_again(child, seen))
     }
@@ -3357,17 +3351,9 @@ impl<'a> Compiler<'a> {
         };
         named
             || self
-                .evaluated_children(node)
+                .children(node)
                 .into_iter()
                 .any(|child| self.may_have_effect(child, seen))
-    }
-
-    fn evaluated_children(&self, node: NodeId) -> Vec<NodeId> {
-        let mut children = self.children(node);
-        if let NodeKind::SetFilter { bound, .. } = self.node(node).1 {
-            children.push(bound.set);
-        }
-        children
     }
 
     pub(crate) fn has_closed_startup_body(&self, index: Index) -> bool {
@@ -4142,12 +4128,6 @@ impl<'a> Compiler<'a> {
             }
             _ => true,
         };
-        if mode == Repeatability::ActionSplit
-            && let NodeKind::SetFilter { bound, .. } = kind
-            && !self.is_repeatable(bound.set, seen, mode)
-        {
-            return false;
-        }
         is_repeatable
             && kind
                 .children()
@@ -4913,13 +4893,7 @@ impl<'a> Compiler<'a> {
                 },
                 _ => kind.children(),
             },
-            _ => {
-                let mut children = kind.children();
-                if let NodeKind::SetFilter { bound, .. } = kind {
-                    children.push(bound.set);
-                }
-                children
-            }
+            _ => kind.children(),
         }
     }
 
@@ -5754,7 +5728,7 @@ impl<'a> Compiler<'a> {
         };
         named
             || self
-                .evaluated_children(node)
+                .children(node)
                 .into_iter()
                 .any(|child| self.may_have_effect_past_arguments(child, seen))
     }
@@ -6433,13 +6407,8 @@ impl<'a> Compiler<'a> {
             NodeKind::Subexpression(_) => 2,
             _ => 0,
         };
-        let filtered = match kind {
-            NodeKind::SetFilter { bound, .. } => Some(bound.set),
-            _ => None,
-        };
         kind.children()
             .into_iter()
-            .chain(filtered)
             .fold(own, |count, child| {
                 if count > 1 {
                     count
@@ -6479,13 +6448,8 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
-        let filtered = match kind {
-            NodeKind::SetFilter { bound, .. } => Some(bound.set),
-            _ => None,
-        };
         kind.children()
             .into_iter()
-            .chain(filtered)
             .any(|child| self.may_normalize_name(child, name))
     }
 
@@ -6595,10 +6559,6 @@ impl<'a> Compiler<'a> {
             | NodeKind::Subexpression(_)
             | NodeKind::Reference(_)
             | NodeKind::Definition(_) => !self.may_name(node, name),
-            NodeKind::SetFilter { bound, predicate } => {
-                self.names_only_eagerly(bound.set, name)
-                    && self.names_only_eagerly(*predicate, name)
-            }
             _ => kind
                 .children()
                 .into_iter()
@@ -7873,7 +7833,7 @@ impl<'a> Compiler<'a> {
                     || matches!(kind, NodeKind::String(text) if self.is_run_key(*text));
             }
         }
-        for child in self.evaluated_children(id) {
+        for child in self.children(id) {
             self.find_reads(child, scope, is_seen, seen, found);
         }
     }
@@ -8326,7 +8286,6 @@ impl Compiler<'_> {
                 }
                 NodeKind::Subexpression(_) => return false,
                 NodeKind::Reference(target) => pending.push(*target),
-                NodeKind::SetFilter { bound, .. } => pending.push(bound.set),
                 _ => {}
             }
             pending.extend(kind.children());
@@ -8357,7 +8316,6 @@ impl Compiler<'_> {
                 }
                 NodeKind::Subexpression(_) => return true,
                 NodeKind::Reference(target) => pending.push(*target),
-                NodeKind::SetFilter { bound, .. } => pending.push(bound.set),
                 NodeKind::Apply { name, args }
                     if let Some((definition, position)) = own
                         && let Resolution::Definition(index) = name.resolution
