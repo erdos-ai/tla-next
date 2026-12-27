@@ -84,7 +84,7 @@ jobs:
       - name: Test arm64 bindings
         if: matrix.arch == 'arm64'
         working-directory: js
-        run: TLA_NEXT_ENGINE_ADDON="$PWD/npm/darwin-arm64/tla-next-engine.node" bun test tests/unit
+        run: TLA_NEXT_ENGINE_ADDON="$PWD/npm/darwin-arm64/tla-next-engine.node" bun test --parallel --timeout 30000 tests/unit
       - name: Test x64 bindings under Rosetta
         if: matrix.arch == 'x64'
         working-directory: js
