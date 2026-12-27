@@ -19,6 +19,9 @@ const FIXTURES = join(import.meta.dirname, "../../../tests/fixtures");
 
 const CLI = join(import.meta.dirname, "../../src/cli.ts");
 
+// Whether the CLI runs the native binary (tests/setup.ts), which reads the file system itself.
+const IS_INSTALLED = process.env.TLA_NEXT_TEST_INSTALLED !== undefined;
+
 const copies: string[] = [];
 
 afterAll(() => copies.forEach((copy) => rmSync(copy, { recursive: true, force: true })));
@@ -501,7 +504,7 @@ describe("the CLI reports results like TLC", () => {
     const result = runCli("water-jugs", "WaterJugs", ["-dumpTrace", "json", path]);
     expect(result.status).toBe(1);
     expect(result.stderr).toBe(
-      "tla-next: not native yet: the engine stopped: an invariant violated: -dumpTrace into a directory that doesn't exist\n",
+      `tla-next: not native yet: ${IS_INSTALLED ? "-dumpTrace into a file it can't write" : "the engine stopped: an invariant violated: -dumpTrace into a directory that doesn't exist"}\n`,
     );
   });
 
@@ -1013,7 +1016,7 @@ describe("the CLI takes several specs and globs", () => {
     expect(getSteadyLines(glob.stdout)).toEqual(getSteadyLines(literal.stdout));
   });
 
-  it.each(["cli-output", "tlc-spec"])(
+  it.skipIf(IS_INSTALLED).each(["cli-output", "tlc-spec"])(
     "declines directory globs on the source host in %s",
     (directory) => {
       expectDeclined(runCliWith(directory, ["*.tla"]), "directory globs on this host");

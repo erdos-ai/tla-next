@@ -177,7 +177,7 @@ to stderr, restores any partial output files, and exits with status `1`.
 
 | Variable | Purpose |
 | --- | --- |
-| `TLA_NEXT_ENGINE_ADDON` | Explicit path to `tla-next-engine.node` (overrides platform package resolution) |
+| `TLA_NEXT_ENGINE_ADDON` | Explicit path to `tla-next-engine.node` (overrides platform package resolution), which the npm CLI then checks with in-process instead of running the platform package's native binary |
 | `TLA_NEXT_ENGINE_WASM` | Explicit path to `tla-next-engine.wasm` (forces WebAssembly engine) |
 | `TLA_NEXT_WORKERS` | Override worker count for the native engine |
 | `TLA_NEXT_SHARED_LEVEL` | Minimum BFS level width before work sharing across threads |
