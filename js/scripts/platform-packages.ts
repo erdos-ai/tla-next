@@ -8,10 +8,11 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 import { ADDON_FILE, WASM_FILE } from "../src/engine/native";
 
@@ -106,6 +107,20 @@ export const useBuiltAddon = () => {
     process.env.TLA_NEXT_ENGINE_WASM === undefined
   ) {
     process.env.TLA_NEXT_ENGINE_ADDON = addon;
+  }
+};
+
+export const linkBuiltPackage = () => {
+  const addon = getBuiltAddon();
+  if (addon === undefined) throw new Error("Build the platform package first");
+  const scope = join(PACKAGE_DIRECTORY, "node_modules/@erdos-ai");
+  const link = join(scope, `tla-next-${basename(dirname(addon))}`);
+  mkdirSync(scope, { recursive: true });
+  try {
+    symlinkSync(dirname(addon), link, "junction");
+  } catch (error) {
+    // Another test file's process may have linked it first.
+    if (!existsSync(link)) throw error;
   }
 };
 

@@ -110,8 +110,10 @@ jobs:
           export TLA_RS_BIN="$RUNNER_TEMP/tla-rs/bin/tla"
           mkdir -p "$RUNNER_TEMP/benchmark"
           cd js
-          # The checkers that run dist/cli.js, under Node and Bun, check with the addon built above.
-          export TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/tla-next-engine.node"
+          # The checkers that run the CLI under Node and Bun find the platform package built above
+          # as an install does.
+          mkdir -p node_modules/@erdos-ai
+          ln -sfn "$PWD/npm/linux-x64-gnu" node_modules/@erdos-ai/tla-next-linux-x64-gnu
           status=0
           bun scripts/bench-suite.ts --runs "$RUNS" --checkers "$CHECKERS" --timeout "$TIMEOUT" \
             --suite "$SUITE" \
